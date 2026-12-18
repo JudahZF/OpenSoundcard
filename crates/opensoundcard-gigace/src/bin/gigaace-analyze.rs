@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::OsString,
     path::{Path, PathBuf},
     process,
 };
@@ -9,7 +10,7 @@ use opensoundcard_gigace::analysis::{
 };
 
 fn main() {
-    let args = match Args::parse(env::args().skip(1)) {
+    let args = match Args::parse(env::args_os().skip(1)) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("{message}");
@@ -38,30 +39,37 @@ struct Args {
 impl Args {
     fn parse<I>(args: I) -> Result<Self, String>
     where
-        I: IntoIterator<Item = String>,
+        I: IntoIterator<Item = OsString>,
     {
         let mut input = None;
         let mut max_channels = DEFAULT_PROBE_CHANNELS;
         let mut args = args.into_iter();
 
         while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
+            match arg.to_str() {
+                Some("-h" | "--help") => {
                     print_usage();
                     process::exit(0);
                 }
-                "--max-channels" => {
+                Some("--max-channels") => {
                     let value = args
                         .next()
                         .ok_or_else(|| "--max-channels requires a value".to_string())?;
                     max_channels = value
+                        .to_str()
+                        .ok_or_else(|| "--max-channels must be a positive integer".to_string())?
                         .parse::<usize>()
                         .map_err(|_| "--max-channels must be a positive integer".to_string())?;
                     if max_channels == 0 {
                         return Err("--max-channels must be greater than zero".to_string());
                     }
                 }
-                _ if arg.starts_with('-') => return Err(format!("unknown option: {arg}")),
+                Some(option) if option.starts_with('-') => {
+                    return Err(format!("unknown option: {option}"));
+                }
+                None if arg.as_encoded_bytes().starts_with(b"-") => {
+                    return Err(format!("unknown option: {}", arg.to_string_lossy()));
+                }
                 _ => {
                     if input.replace(PathBuf::from(arg)).is_some() {
                         return Err("only one input capture path is supported".to_string());
@@ -149,5 +157,34 @@ fn print_report(input: &Path, report: &DecodeProbeReport) {
             alternate.clipping_ratio,
             alternate.counter_continuity,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_preserves_non_utf8_capture_path_and_rejects_non_utf8_option_value() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw_path = OsString::from_vec(b"/tmp/capture-\xff.pcapng".to_vec());
+        let parsed = Args::parse([
+            OsString::from("--max-channels"),
+            OsString::from("32"),
+            raw_path.clone(),
+        ])
+        .expect("non-UTF-8 capture path should parse");
+
+        assert_eq!(parsed.input, PathBuf::from(raw_path));
+        assert_eq!(parsed.max_channels, 32);
+
+        let bad_channels = Args::parse([
+            OsString::from("--max-channels"),
+            OsString::from_vec(vec![0xff]),
+            OsString::from("capture.pcap"),
+        ]);
+        assert!(bad_channels.is_err());
     }
 }

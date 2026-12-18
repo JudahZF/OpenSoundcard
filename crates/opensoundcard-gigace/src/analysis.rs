@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, collections::BTreeMap, error::Error, fmt, fs, io, path::Path, str};
 
 pub use crate::decoder::GIGAACE_ETHERTYPE as GIGAACE_SLINK_ETHERTYPE;
-use crate::decoder::{decode_wire, DecodeError, AUDIO_SLOTS, FRAME_SIZE, FRAME_SIZE_WITH_FCS};
+use crate::decoder::{decode_wire, DecodeError, AUDIO_SLOTS, FRAME_SIZE};
 
 pub const GIGAACE_CARD_ETHERTYPE: u16 = 0x00e1;
 pub const BROADCAST_MAC: [u8; 6] = [0xff; 6];
@@ -13,10 +13,16 @@ pub const MIN_LIVE_AUDIO_FRAME_SIZE: usize = FRAME_SIZE;
 
 const COUNTER_OFFSET: usize = 19;
 const ETHERNET_HEADER_BYTES: usize = 14;
+const MIN_ETHERNET_FRAME_BYTES: usize = 60;
 const PCM24_SCALE: f32 = 8_388_608.0;
 const NEAR_ZERO_THRESHOLD: f32 = 16.0 / PCM24_SCALE;
 const CLIPPING_THRESHOLD: f32 = 0.999;
 const PCAP_LINKTYPE_ETHERNET: u32 = 1;
+const PCAP_LINKTYPE_MASK: u32 = 0x0000_ffff;
+const PCAP_LINKTYPE_FCS_PRESENT: u32 = 0x0400_0000;
+const PCAP_LINKTYPE_FCS_LENGTH_MASK: u32 = 0xf000_0000;
+const PCAP_LINKTYPE_RESERVED_MASK: u32 =
+    !(PCAP_LINKTYPE_MASK | PCAP_LINKTYPE_FCS_PRESENT | PCAP_LINKTYPE_FCS_LENGTH_MASK);
 const PCAP_GLOBAL_HEADER_BYTES: usize = 24;
 const PCAP_PACKET_HEADER_BYTES: usize = 16;
 const PCAPNG_SECTION_HEADER_BLOCK: [u8; 4] = [0x0a, 0x0d, 0x0d, 0x0a];
@@ -184,6 +190,25 @@ impl From<io::Error> for CaptureAnalysisError {
 enum Endian {
     Little,
     Big,
+}
+
+#[derive(Clone, Copy)]
+struct PcapngInterface {
+    linktype: u32,
+    snaplen: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HexDumpFormat {
+    OffsetPrefixed,
+    FramePerLine,
+    WrappedBareHex,
+}
+
+enum HexLine {
+    Separator,
+    Offset { offset: u32, bytes: Vec<u8> },
+    Raw(Vec<u8>),
 }
 
 pub fn analyze_capture_file(
@@ -607,7 +632,7 @@ fn parse_pcap(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>, CaptureAnalysisError>
     }
 
     let linktype = read_u32(data, 20, endian);
-    if linktype != PCAP_LINKTYPE_ETHERNET {
+    if !is_supported_pcap_ethernet_linktype(linktype) {
         return Err(CaptureAnalysisError::UnsupportedPcapLinkType { linktype });
     }
 
@@ -638,6 +663,21 @@ fn parse_pcap(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>, CaptureAnalysisError>
     Ok(Some(frames))
 }
 
+fn is_supported_pcap_ethernet_linktype(raw_linktype: u32) -> bool {
+    if (raw_linktype & PCAP_LINKTYPE_MASK) != PCAP_LINKTYPE_ETHERNET {
+        return false;
+    }
+    if (raw_linktype & PCAP_LINKTYPE_RESERVED_MASK) != 0 {
+        return false;
+    }
+    let fcs_words = (raw_linktype & PCAP_LINKTYPE_FCS_LENGTH_MASK) >> 28;
+    if (raw_linktype & PCAP_LINKTYPE_FCS_PRESENT) != 0 {
+        matches!(fcs_words, 0 | 2)
+    } else {
+        fcs_words == 0
+    }
+}
+
 fn pcap_endian(data: &[u8]) -> Option<Endian> {
     match data.get(..4)? {
         [0xd4, 0xc3, 0xb2, 0xa1] | [0x4d, 0x3c, 0xb2, 0xa1] => Some(Endian::Little),
@@ -652,7 +692,7 @@ fn parse_pcapng(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>, CaptureAnalysisErro
     }
 
     let mut frames = Vec::new();
-    let mut interfaces = Vec::<u32>::new();
+    let mut interfaces = Vec::<PcapngInterface>::new();
     let mut offset = 0;
     let mut endian = None;
 
@@ -710,7 +750,10 @@ fn parse_pcapng(data: &[u8]) -> Result<Option<Vec<Vec<u8>>>, CaptureAnalysisErro
                         "pcapng interface block is incomplete",
                     ));
                 }
-                interfaces.push(read_u16(body, 0, block_endian) as u32);
+                interfaces.push(PcapngInterface {
+                    linktype: u32::from(read_u16(body, 0, block_endian)),
+                    snaplen: read_u32(body, 4, block_endian),
+                });
             }
             PCAPNG_EPB => {
                 parse_pcapng_epb(body, block_endian, &interfaces, &mut frames)?;
@@ -740,7 +783,7 @@ fn pcapng_section_endian(data: &[u8], offset: usize) -> Result<Endian, CaptureAn
 fn parse_pcapng_epb(
     body: &[u8],
     endian: Endian,
-    interfaces: &[u32],
+    interfaces: &[PcapngInterface],
     frames: &mut Vec<Vec<u8>>,
 ) -> Result<(), CaptureAnalysisError> {
     if body.len() < 20 {
@@ -750,10 +793,12 @@ fn parse_pcapng_epb(
     }
 
     let interface_id = read_u32(body, 0, endian) as usize;
-    if interfaces
+    let interface = interfaces
         .get(interface_id)
-        .is_some_and(|linktype| *linktype != PCAP_LINKTYPE_ETHERNET)
-    {
+        .ok_or(CaptureAnalysisError::MalformedCapture(
+            "pcapng enhanced packet block references an undeclared interface",
+        ))?;
+    if interface.linktype != PCAP_LINKTYPE_ETHERNET {
         return Ok(());
     }
 
@@ -778,7 +823,7 @@ fn parse_pcapng_epb(
 fn parse_pcapng_spb(
     body: &[u8],
     endian: Endian,
-    interfaces: &[u32],
+    interfaces: &[PcapngInterface],
     frames: &mut Vec<Vec<u8>>,
 ) -> Result<(), CaptureAnalysisError> {
     if body.len() < 4 {
@@ -786,51 +831,151 @@ fn parse_pcapng_spb(
             "pcapng simple packet block is incomplete",
         ));
     }
-    if interfaces
+    let interface = interfaces
         .first()
-        .is_some_and(|linktype| *linktype != PCAP_LINKTYPE_ETHERNET)
-    {
+        .ok_or(CaptureAnalysisError::MalformedCapture(
+            "pcapng simple packet block appeared before an interface description block",
+        ))?;
+    if interface.linktype != PCAP_LINKTYPE_ETHERNET {
         return Ok(());
     }
 
     let original_len = read_u32(body, 0, endian) as usize;
-    let captured_len = original_len.min(body.len() - 4);
+    let captured_len = if interface.snaplen == 0 {
+        original_len
+    } else {
+        original_len.min(interface.snaplen as usize)
+    };
+    let padded_len = captured_len.checked_add(3).map(|len| len & !3).ok_or(
+        CaptureAnalysisError::MalformedCapture("pcapng simple packet length overflow"),
+    )?;
+    let padded_end =
+        4_usize
+            .checked_add(padded_len)
+            .ok_or(CaptureAnalysisError::MalformedCapture(
+                "pcapng simple packet length overflow",
+            ))?;
+    if padded_end > body.len() {
+        return Err(CaptureAnalysisError::MalformedCapture(
+            "pcapng simple packet data is incomplete",
+        ));
+    }
+
     frames.push(body[4..4 + captured_len].to_vec());
     Ok(())
 }
 
 fn parse_hex_dump(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     let text = str::from_utf8(data).ok()?;
+    let lines: Vec<HexLine> = text.lines().map(parse_hex_line).collect();
+    let format = classify_hex_dump(&lines);
+
     let mut frames = Vec::new();
     let mut current = Vec::new();
 
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            flush_hex_frame(&mut frames, &mut current);
-            continue;
-        }
-
-        if let Some(bytes) = parse_offset_hex_line(trimmed) {
-            current.extend(bytes);
-            continue;
-        }
-
-        if let Some(bytes) = parse_raw_hex_line(trimmed) {
-            // ah-gigaace publishes SQ-5 and Avantis captures as one complete frame per line.
-            if current.is_empty() && matches!(bytes.len(), FRAME_SIZE | FRAME_SIZE_WITH_FCS) {
-                frames.push(bytes);
-                continue;
+    match format {
+        HexDumpFormat::OffsetPrefixed => {
+            for line in lines {
+                match line {
+                    HexLine::Offset { offset, bytes } => {
+                        if offset == 0 && !current.is_empty() {
+                            flush_hex_frame(&mut frames, &mut current);
+                        }
+                        current.extend(bytes);
+                    }
+                    HexLine::Separator | HexLine::Raw(_) => {
+                        flush_hex_frame(&mut frames, &mut current);
+                    }
+                }
             }
-            current.extend(bytes);
-            continue;
+            flush_hex_frame(&mut frames, &mut current);
         }
-
-        flush_hex_frame(&mut frames, &mut current);
+        HexDumpFormat::FramePerLine => {
+            for line in lines {
+                if let HexLine::Raw(bytes) = line {
+                    if bytes.len() >= ETHERNET_HEADER_BYTES {
+                        frames.push(bytes);
+                    }
+                }
+            }
+        }
+        HexDumpFormat::WrappedBareHex => {
+            for line in lines {
+                match line {
+                    HexLine::Raw(bytes) => current.extend(bytes),
+                    HexLine::Separator | HexLine::Offset { .. } => {
+                        flush_hex_frame(&mut frames, &mut current);
+                    }
+                }
+            }
+            flush_hex_frame(&mut frames, &mut current);
+        }
     }
 
-    flush_hex_frame(&mut frames, &mut current);
     (!frames.is_empty()).then_some(frames)
+}
+
+fn parse_hex_line(line: &str) -> HexLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return HexLine::Separator;
+    }
+    if let Some((offset, bytes)) = parse_offset_hex_line(trimmed) {
+        return HexLine::Offset { offset, bytes };
+    }
+    if let Some(bytes) = parse_raw_hex_line(trimmed) {
+        return HexLine::Raw(bytes);
+    }
+    HexLine::Separator
+}
+
+fn classify_hex_dump(lines: &[HexLine]) -> HexDumpFormat {
+    if lines
+        .iter()
+        .any(|line| matches!(line, HexLine::Offset { .. }))
+    {
+        return HexDumpFormat::OffsetPrefixed;
+    }
+    if is_frame_per_line(lines) {
+        HexDumpFormat::FramePerLine
+    } else {
+        HexDumpFormat::WrappedBareHex
+    }
+}
+
+fn is_frame_per_line(lines: &[HexLine]) -> bool {
+    let mut has_raw = false;
+    let mut group_lens = Vec::new();
+
+    for line in lines {
+        match line {
+            HexLine::Raw(bytes) => {
+                has_raw = true;
+                if bytes.len() < ETHERNET_HEADER_BYTES {
+                    return false;
+                }
+                group_lens.push(bytes.len());
+            }
+            HexLine::Separator | HexLine::Offset { .. } => {
+                if is_wrapped_bare_hex_group(&group_lens) {
+                    return false;
+                }
+                group_lens.clear();
+            }
+        }
+    }
+
+    has_raw && !is_wrapped_bare_hex_group(&group_lens)
+}
+
+fn is_wrapped_bare_hex_group(group_lens: &[usize]) -> bool {
+    let Some((&last, prefix)) = group_lens.split_last() else {
+        return false;
+    };
+    let Some(&width) = prefix.first() else {
+        return false;
+    };
+    width < MIN_ETHERNET_FRAME_BYTES && prefix.iter().all(|&len| len == width) && last <= width
 }
 
 fn flush_hex_frame(frames: &mut Vec<Vec<u8>>, current: &mut Vec<u8>) {
@@ -841,13 +986,18 @@ fn flush_hex_frame(frames: &mut Vec<Vec<u8>>, current: &mut Vec<u8>) {
     }
 }
 
-fn parse_offset_hex_line(line: &str) -> Option<Vec<u8>> {
-    let (offset, rest) = line.split_once(':')?;
-    let offset = offset.trim().trim_start_matches("0x");
-    if offset.is_empty() || offset.len() > 8 || !offset.chars().all(|ch| ch.is_ascii_hexdigit()) {
+fn parse_offset_hex_line(line: &str) -> Option<(u32, Vec<u8>)> {
+    let (offset_text, rest) = line.split_once(':')?;
+    let offset_text = offset_text.trim().trim_start_matches("0x");
+    if offset_text.is_empty()
+        || offset_text.len() > 8
+        || !offset_text.chars().all(|ch| ch.is_ascii_hexdigit())
+    {
         return None;
     }
-    parse_hex_words(rest)
+    let offset = u32::from_str_radix(offset_text, 16).ok()?;
+    let bytes = parse_hex_words(rest)?;
+    Some((offset, bytes))
 }
 
 fn parse_raw_hex_line(line: &str) -> Option<Vec<u8>> {
@@ -1055,13 +1205,142 @@ mod tests {
     }
 
     #[test]
+    fn parser_distinguishes_frame_per_line_and_wrapped_bare_hex() {
+        let full = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
+        let short = full[..64].to_vec();
+
+        let frame_per_line = format!("{}\n{}\n", hex_encode(&short), hex_encode(&full));
+        let parsed = parse_capture_frames(frame_per_line.as_bytes()).unwrap();
+        assert_eq!(parsed, vec![short.clone(), full.clone()]);
+
+        let wrapped_spaced = short
+            .chunks(16)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            parse_capture_frames(wrapped_spaced.as_bytes()).unwrap(),
+            vec![short.clone()]
+        );
+
+        let wrapped_unspaced = full
+            .chunks(30)
+            .map(hex_encode)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            parse_capture_frames(wrapped_unspaced.as_bytes()).unwrap(),
+            vec![full]
+        );
+    }
+
+    #[test]
     fn parser_reads_classic_pcap_ethernet_packets() {
         let frame = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
-        let capture = synthetic_pcap(&frame);
+        let capture = synthetic_pcap_with_linktype(&frame, PCAP_LINKTYPE_ETHERNET);
 
         let parsed = parse_capture_frames(&capture).expect("synthetic pcap should parse");
 
         assert_eq!(parsed, vec![frame]);
+    }
+
+    #[test]
+    fn parser_accepts_classic_pcap_ethernet_with_fcs_metadata() {
+        let mut frame = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
+        frame.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        let with_fcs = synthetic_pcap_with_linktype(&frame, 0x2400_0001);
+        assert_eq!(
+            parse_capture_frames(&with_fcs).unwrap(),
+            vec![frame.clone()]
+        );
+
+        let zero_fcs = synthetic_pcap_with_linktype(&frame, 0x0400_0001);
+        assert_eq!(
+            parse_capture_frames(&zero_fcs).unwrap(),
+            vec![frame.clone()]
+        );
+
+        for invalid_linktype in [101, 0x0001_0001, 0x2000_0001, 0x1400_0001] {
+            let invalid = synthetic_pcap_with_linktype(&frame, invalid_linktype);
+            assert!(matches!(
+                parse_capture_frames(&invalid),
+                Err(CaptureAnalysisError::UnsupportedPcapLinkType { linktype })
+                    if linktype == invalid_linktype
+            ));
+        }
+    }
+
+    #[test]
+    fn parser_respects_pcapng_spb_snaplen_and_padding() {
+        let frame = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
+        let snaplen = (FRAME_SIZE - 1) as u32;
+        let capture = synthetic_pcapng(&[
+            pcapng_shb(),
+            pcapng_idb(PCAP_LINKTYPE_ETHERNET as u16, snaplen),
+            pcapng_spb(FRAME_SIZE as u32, &frame[..snaplen as usize]),
+        ]);
+
+        let parsed = parse_capture_frames(&capture).expect("SPB with snaplen should parse");
+        assert_eq!(parsed, vec![frame[..snaplen as usize].to_vec()]);
+        let report = analyze_ethernet_frames(parsed.iter().map(Vec::as_slice), 64);
+        assert_eq!(report.audio_frame_count, 0);
+        assert_eq!(report.short_gigaace_frame_count, 1);
+
+        let truncated = synthetic_pcapng(&[
+            pcapng_shb(),
+            pcapng_idb(PCAP_LINKTYPE_ETHERNET as u16, snaplen),
+            pcapng_spb(FRAME_SIZE as u32, &frame[..64]),
+        ]);
+        assert!(matches!(
+            parse_capture_frames(&truncated),
+            Err(CaptureAnalysisError::MalformedCapture(_))
+        ));
+    }
+
+    #[test]
+    fn parser_rejects_pcapng_packets_for_undeclared_interfaces() {
+        let frame = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
+
+        let epb_missing_idb = synthetic_pcapng(&[pcapng_shb(), pcapng_epb(0, &frame)]);
+        assert!(matches!(
+            parse_capture_frames(&epb_missing_idb),
+            Err(CaptureAnalysisError::MalformedCapture(_))
+        ));
+
+        let epb_oob_idb = synthetic_pcapng(&[
+            pcapng_shb(),
+            pcapng_idb(PCAP_LINKTYPE_ETHERNET as u16, 0),
+            pcapng_epb(1, &frame),
+        ]);
+        assert!(matches!(
+            parse_capture_frames(&epb_oob_idb),
+            Err(CaptureAnalysisError::MalformedCapture(_))
+        ));
+
+        let spb_missing_idb =
+            synthetic_pcapng(&[pcapng_shb(), pcapng_spb(frame.len() as u32, &frame)]);
+        assert!(matches!(
+            parse_capture_frames(&spb_missing_idb),
+            Err(CaptureAnalysisError::MalformedCapture(_))
+        ));
+
+        let non_ethernet = synthetic_pcapng(&[
+            pcapng_shb(),
+            pcapng_idb(101, 0),
+            pcapng_epb(0, &frame),
+            pcapng_spb(frame.len() as u32, &frame),
+        ]);
+        assert_eq!(
+            parse_capture_frames(&non_ethernet).unwrap(),
+            Vec::<Vec<u8>>::new()
+        );
     }
 
     #[test]
@@ -1077,6 +1356,15 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(&parsed[0][..6], &BROADCAST_MAC);
         assert_eq!(read_u16_be(&parsed[0], 12), 0x04ee);
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
     }
 
     fn score_for(
@@ -1129,7 +1417,7 @@ mod tests {
         [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8]
     }
 
-    fn synthetic_pcap(frame: &[u8]) -> Vec<u8> {
+    fn synthetic_pcap_with_linktype(frame: &[u8], linktype: u32) -> Vec<u8> {
         let mut capture = Vec::new();
         capture.extend_from_slice(&[0xd4, 0xc3, 0xb2, 0xa1]);
         capture.extend_from_slice(&2_u16.to_le_bytes());
@@ -1137,12 +1425,71 @@ mod tests {
         capture.extend_from_slice(&0_i32.to_le_bytes());
         capture.extend_from_slice(&0_u32.to_le_bytes());
         capture.extend_from_slice(&65_535_u32.to_le_bytes());
-        capture.extend_from_slice(&PCAP_LINKTYPE_ETHERNET.to_le_bytes());
+        capture.extend_from_slice(&linktype.to_le_bytes());
         capture.extend_from_slice(&0_u32.to_le_bytes());
         capture.extend_from_slice(&0_u32.to_le_bytes());
         capture.extend_from_slice(&(frame.len() as u32).to_le_bytes());
         capture.extend_from_slice(&(frame.len() as u32).to_le_bytes());
         capture.extend_from_slice(frame);
         capture
+    }
+
+    fn synthetic_pcapng(blocks: &[Vec<u8>]) -> Vec<u8> {
+        let mut capture = Vec::new();
+        for block in blocks {
+            capture.extend_from_slice(block);
+        }
+        capture
+    }
+
+    fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
+        let total_len = (12 + body.len()) as u32;
+        let mut block = Vec::with_capacity(total_len as usize);
+        block.extend_from_slice(&block_type.to_le_bytes());
+        block.extend_from_slice(&total_len.to_le_bytes());
+        block.extend_from_slice(body);
+        block.extend_from_slice(&total_len.to_le_bytes());
+        block
+    }
+
+    fn pcapng_shb() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x1a2b_3c4d_u32.to_le_bytes());
+        body.extend_from_slice(&1_u16.to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.extend_from_slice(&(-1_i64).to_le_bytes());
+        pcapng_block(0x0a0d_0d0a, &body)
+    }
+
+    fn pcapng_idb(linktype: u16, snaplen: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&linktype.to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.extend_from_slice(&snaplen.to_le_bytes());
+        pcapng_block(PCAPNG_IDB, &body)
+    }
+
+    fn pcapng_epb(interface_id: u32, packet: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&interface_id.to_le_bytes());
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(&0_u32.to_le_bytes());
+        body.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+        body.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+        body.extend_from_slice(packet);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+        pcapng_block(PCAPNG_EPB, &body)
+    }
+
+    fn pcapng_spb(original_len: u32, packet: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&original_len.to_le_bytes());
+        body.extend_from_slice(packet);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+        pcapng_block(PCAPNG_SPB, &body)
     }
 }

@@ -75,10 +75,10 @@ impl GigaAceCaptureAnalyzer {
         }
 
         if let Some(reason) = live_audio_reject_reason(frame) {
-            self.record_reject_reason(reason.clone());
             if let Some(response) = console_response {
                 return CapturedPacket::ConsoleResponse(response);
             }
+            self.record_reject_reason(reason.clone());
             return CapturedPacket::Rejected(reason);
         }
 
@@ -91,11 +91,11 @@ impl GigaAceCaptureAnalyzer {
                 })
             }
             Err(error) => {
-                self.counters.decode_error_count += 1;
-                self.counters.last_decode_error = Some(error.clone());
                 if let Some(response) = console_response {
                     CapturedPacket::ConsoleResponse(response)
                 } else {
+                    self.counters.decode_error_count += 1;
+                    self.counters.last_decode_error = Some(error.clone());
                     CapturedPacket::Ignored(error)
                 }
             }
@@ -163,6 +163,11 @@ mod tests {
         assert_eq!(snapshot.counters.packet_count, 1);
         assert_eq!(snapshot.counters.decoded_frame_count, 0);
         assert_eq!(snapshot.counters.console_response_count, 1);
+        assert_eq!(snapshot.counters.rejected_audio_frame_count, 0);
+        assert_eq!(snapshot.counters.short_frame_count, 0);
+        assert_eq!(snapshot.counters.decode_error_count, 0);
+        assert_eq!(snapshot.counters.last_reject_reason, None);
+        assert_eq!(snapshot.counters.last_decode_error, None);
         assert_eq!(
             snapshot
                 .counters
@@ -170,6 +175,44 @@ mod tests {
                 .map(|response| response.src_mac),
             Some(src_mac)
         );
+    }
+
+    #[test]
+    fn analyzer_skips_decode_error_counters_for_console_responses() {
+        let mut analyzer = GigaAceCaptureAnalyzer::default();
+        let mut console_invalid_audio = synthetic_audio_frame();
+        console_invalid_audio[14..19].copy_from_slice(&[0x00, 0x00, 0x04, 0xea, 0x00]);
+        console_invalid_audio[19] = 32;
+
+        let packet = analyzer.observe_packet(&console_invalid_audio);
+        assert!(matches!(packet, CapturedPacket::ConsoleResponse(_)));
+        let snapshot = analyzer.snapshot();
+        assert_eq!(snapshot.counters.console_response_count, 1);
+        assert_eq!(snapshot.counters.decode_error_count, 0);
+        assert_eq!(snapshot.counters.last_decode_error, None);
+        assert_eq!(snapshot.counters.rejected_audio_frame_count, 0);
+
+        let mut console_valid_audio = synthetic_audio_frame();
+        console_valid_audio[14..19].copy_from_slice(&[0x00, 0x00, 0x04, 0xea, 0x00]);
+        let decoded = analyzer.observe_packet(&console_valid_audio);
+        assert!(matches!(
+            decoded,
+            CapturedPacket::Decoded(CapturedGigaAceFrame {
+                console_response: Some(_),
+                ..
+            })
+        ));
+
+        let mut plain_invalid_audio = synthetic_audio_frame();
+        plain_invalid_audio[19] = 32;
+        let ignored = analyzer.observe_packet(&plain_invalid_audio);
+        assert!(matches!(ignored, CapturedPacket::Ignored(_)));
+
+        let snapshot = analyzer.snapshot();
+        assert_eq!(snapshot.counters.decoded_frame_count, 1);
+        assert_eq!(snapshot.counters.console_response_count, 2);
+        assert_eq!(snapshot.counters.decode_error_count, 1);
+        assert!(snapshot.counters.last_decode_error.is_some());
     }
 
     #[test]
