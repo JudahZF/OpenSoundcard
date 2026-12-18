@@ -10,6 +10,11 @@ pub mod rtsp;
 pub mod sap;
 pub mod sdp;
 
+/// The AES67 sample rates this crate sends and receives at. 48 kHz is the
+/// default; 96 kHz is selectable per stream.
+pub use quanta_aes67::time::SampleRate;
+
+/// The default AES67 sample rate in Hz (the AES67 mandatory rate).
 pub const AES67_SAMPLE_RATE: u32 = 48_000;
 pub const DEFAULT_MULTICAST_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 69, 0, 2);
 pub const DEFAULT_RTP_PORT: u16 = 5004;

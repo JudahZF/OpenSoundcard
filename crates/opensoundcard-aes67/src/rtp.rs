@@ -161,9 +161,9 @@ pub struct JitterBuffer<T> {
 }
 
 impl<T> JitterBuffer<T> {
-    pub fn new(samples_per_packet: u16) -> Self {
+    pub fn new(samples_per_packet: u16, sample_rate: crate::SampleRate) -> Self {
         let packet_period =
-            Duration::from_secs_f64(samples_per_packet as f64 / crate::AES67_SAMPLE_RATE as f64);
+            Duration::from_secs_f64(samples_per_packet as f64 / sample_rate.hz() as f64);
         Self {
             delay: Duration::from_millis(4),
             packet_period,
@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn jitter_buffer_reorders_deduplicates_and_conceals_to_deadline() {
         let start = Instant::now();
-        let mut jitter = JitterBuffer::new(48);
+        let mut jitter = JitterBuffer::new(48, crate::SampleRate::Hz48000);
         jitter.push(7, 10, 1000, "ten", start);
         jitter.push(7, 12, 1096, "twelve", start);
         jitter.push(7, 12, 1096, "duplicate", start);

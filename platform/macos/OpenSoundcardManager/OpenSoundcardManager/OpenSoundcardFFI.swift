@@ -222,13 +222,8 @@ enum ProtocolProfile: Int32, CaseIterable, Identifiable {
     }
   }
 
-  var sampleRate: Double {
-    switch self {
-    case .gigaAce, .tunnel:
-      96_000
-    case .aceClassic, .aes67:
-      48_000
-    }
+  var defaultSampleRate: Double {
+    Double(osc_protocol_sample_rate(UInt32(rawValue)))
   }
 
   var inputChannelCount: UInt32 {
@@ -282,6 +277,15 @@ extension OscProtocolResult {
     case .invalidArgument: "Invalid argument"
     default: "Unknown result"
     }
+  }
+}
+
+enum Aes67SampleRate: UInt32, CaseIterable {
+  case khz48 = 48_000
+  case khz96 = 96_000
+
+  var streamFlags: UInt16 {
+    self == .khz96 ? UInt16(OSC_AES67_STREAM_FLAG_96_KHZ) : 0
   }
 }
 
@@ -453,7 +457,7 @@ final class OpenSoundcardHALBridge {
     let value = """
       demo_tone_enabled=\(demoToneEnabled ? 1 : 0)
       protocol_profile=\(settings.protocolProfile.rawValue)
-      sample_rate=\(Int(settings.protocolProfile.sampleRate))
+      sample_rate=\(Int(settings.sampleRate))
       channel_count=\(settings.channelCount.value)
       buffer_frames=\(settings.bufferFrames.value)
       auto_start_capture=\(settings.autoStartCapture ? 1 : 0)

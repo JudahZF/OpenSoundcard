@@ -7,7 +7,7 @@ manager runs the network protocols. The HAL plug-in supplies interleaved
 | Profile | Sample rate | CoreAudio channels | State |
 | --- | --- | --- | --- |
 | gigaACE / GX SLink | 96 kHz | 2, 8, 16, 32 or 64 inputs | **Work in progress**, receive only |
-| AES67 | 48 kHz | 2, 8, 16, 32 or 64 each way | Multicast RX and TX, host clock |
+| AES67 | 48 or 96 kHz | 2, 8, 16, 32 or 64 each way, subject to MTU | Multicast RX and TX, host clock |
 | Tunnel v0 | 96 kHz | 2, 8, 16, 32 or 64 each way | RX and TX, requires adoption and routing |
 | ACE Classic | 48 kHz | 64 each way | Experimental, TX follows an observed frame |
 
@@ -44,13 +44,20 @@ cargo run --locked -p opensoundcard-gigace --bin gigaace-analyze -- path/to/capt
 The manager uses [quanta-aes67](https://github.com/JudahZF/quanta-aes67)
 for RTP headers, L16/L24 receive and L24 transmit. The OpenSoundcard codec
 also supports L32. The manager advertises `OpenSoundcard AES67 TX` on
-`239.69.0.2:5004` with payload type 97. It sends 48 frames per packet
-(1 ms) or 6 frames (125 µs) when needed to fit the interface MTU.
+`239.69.0.2:5004` with payload type 97.
 
-RX prefers SAP/SDP or mDNS with RTSP DESCRIBE. Without an announcement it
-tries to infer a 1 ms stream from multicast RTP. This guess can be ambiguous,
-so advertise the stream for reliable channel mapping. A TX group that
-conflicts with the selected stream moves to a free group in `239.69.0.x`.
+Select **48 kHz** (default) or **96 kHz** to match the other endpoint.
+The manager tries 1 ms packets first, then 125 µs packets to fit the
+interface MTU. At 96 kHz these carry 96 or 12 frames per channel. A
+1,500-byte MTU supports up to 32 of the available channels at 96 kHz.
+For 64 channels at 96 kHz, the smallest L24 frame is 2,358 bytes including
+the Ethernet header. The entire path and receiver must support jumbo frames.
+
+RX selects announced streams at the chosen rate via SAP/SDP or mDNS with
+RTSP DESCRIBE. For unannounced multicast RTP it assumes the chosen rate
+and a 1 ms packet time. Advertise the stream for reliable channel mapping,
+especially at 125 µs. If a discovered stream uses the TX group, the
+manager moves TX to a free group in `239.69.0.x`.
 PTP status is observational. The CoreAudio clock runs independently.
 
 The control-plane design was informed by the BSD-2-licensed `config_tool`

@@ -33,6 +33,7 @@ include = [
   "osc_stagebox_identity_variant_at",
   "osc_stagebox_build_identity_frame",
   "osc_stagebox_console_response",
+  "osc_aes67_l24_samples_per_packet",
   "osc_aes67_decode_packet",
   "osc_aes67_encode_packet",
   "osc_aes67_control_create",

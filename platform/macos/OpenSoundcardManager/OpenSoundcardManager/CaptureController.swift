@@ -235,6 +235,7 @@ private struct Aes67PcmJitterBuffer {
   private var expectedSequence: UInt64?
   private var highestSequence: UInt64?
   private var nextDeadline: UInt64?
+  private var framesPerPacket = 0
   private var packetPeriodNanoseconds: UInt64 = 1_000_000
   private var expectedTimestamp: UInt32 = 0
   private(set) var latePackets: UInt64 = 0
@@ -248,12 +249,14 @@ private struct Aes67PcmJitterBuffer {
 
   mutating func push(_ samples: [Float32], info: OscAes67PacketInfo, now: UInt64) {
     let frameCount = Int(info.frameCount)
-    guard frameCount > 0, samples.count == frameCount * channelCount else { return }
-    if ssrc != info.ssrc || expectedSequence == nil {
+    guard frameCount > 0, info.sample_rate > 0, samples.count == frameCount * channelCount else {
+      return
+    }
+    if ssrc != info.ssrc || frameCount != framesPerPacket || expectedSequence == nil {
       reset(
         ssrc: info.ssrc, sequence: UInt16(truncatingIfNeeded: info.sequence),
         timestamp: info.timestamp,
-        frameCount: frameCount, now: now)
+        frameCount: frameCount, sampleRate: info.sample_rate, now: now)
     }
     var extended = extend(UInt16(truncatingIfNeeded: info.sequence))
     if let expectedSequence, extended < expectedSequence {
@@ -264,7 +267,7 @@ private struct Aes67PcmJitterBuffer {
       reset(
         ssrc: info.ssrc, sequence: UInt16(truncatingIfNeeded: info.sequence),
         timestamp: info.timestamp,
-        frameCount: frameCount, now: now)
+        frameCount: frameCount, sampleRate: info.sample_rate, now: now)
       extended = extend(UInt16(truncatingIfNeeded: info.sequence))
     }
     if pending[extended] != nil {
@@ -287,21 +290,22 @@ private struct Aes67PcmJitterBuffer {
       expectedTimestamp = packet.timestamp &+ UInt32(packet.frameCount)
       return packet.samples
     }
-    let frameCount = max(1, Int(packetPeriodNanoseconds * 48_000 / 1_000_000_000))
-    expectedTimestamp &+= UInt32(frameCount)
-    concealedFrames += UInt64(frameCount)
-    return [Float32](repeating: 0, count: frameCount * channelCount)
+    expectedTimestamp &+= UInt32(framesPerPacket)
+    concealedFrames += UInt64(framesPerPacket)
+    return [Float32](repeating: 0, count: framesPerPacket * channelCount)
   }
 
   private mutating func reset(
-    ssrc: UInt32, sequence: UInt16, timestamp: UInt32, frameCount: Int, now: UInt64
+    ssrc: UInt32, sequence: UInt16, timestamp: UInt32, frameCount: Int, sampleRate: UInt32,
+    now: UInt64
   ) {
     self.ssrc = ssrc
     pending.removeAll(keepingCapacity: true)
     expectedSequence = UInt64(sequence)
     highestSequence = nil
     expectedTimestamp = timestamp
-    packetPeriodNanoseconds = max(1, UInt64(frameCount) * 1_000_000_000 / 48_000)
+    framesPerPacket = frameCount
+    packetPeriodNanoseconds = max(1, UInt64(frameCount) * 1_000_000_000 / UInt64(sampleRate))
     nextDeadline = now + delayNanoseconds
   }
 
@@ -533,6 +537,7 @@ final class CaptureController: @unchecked Sendable {
   func start(
     interfaceName: String,
     profile: ProtocolProfile,
+    aes67Rate: Aes67SampleRate,
     channelCount: UInt32,
     sourceIpAddress: String?,
     sourceMacAddress: String?
@@ -560,6 +565,7 @@ final class CaptureController: @unchecked Sendable {
           runID: runID,
           interfaceName: interfaceName,
           profile: profile,
+          aes67Rate: aes67Rate,
           channelCount: channelCount,
           sourceIpAddress: sourceIpAddress,
           sourceMacAddress: sourceMacAddress
@@ -585,6 +591,7 @@ final class CaptureController: @unchecked Sendable {
     runID: UUID,
     interfaceName: String,
     profile: ProtocolProfile,
+    aes67Rate: Aes67SampleRate,
     channelCount: Int,
     sourceIpAddress: String?,
     sourceMacAddress: String?
@@ -621,18 +628,15 @@ final class CaptureController: @unchecked Sendable {
         guard sourceIp != 0 else {
           throw PcapError.openFailed("AES67 requires an interface with an IPv4 address.")
         }
-        guard
-          let samplesPerPacket = Self.aes67SamplesPerPacket(
-            channelCount: channelCount, mtu: Int(interfaceMtu))
-        else {
+        let samplesPerPacket = osc_aes67_l24_samples_per_packet(
+          aes67Rate.streamFlags, UInt32(channelCount), interfaceMtu)
+        guard samplesPerPacket > 0 else {
           throw Aes67TransmitError.mtuTooSmall(Int(interfaceMtu), channelCount)
         }
-        aes67Control = Self.createAes67Control(
-          sourceIp: sourceIp,
-          sourceMac: sourceMac,
-          channelCount: channelCount,
-          samplesPerPacket: samplesPerPacket
-        )
+        let txStream = Self.defaultAes67TxStreamConfig(
+          sourceIp: sourceIp, sourceMac: sourceMac, channelCount: channelCount,
+          samplesPerPacket: samplesPerPacket, rate: aes67Rate)
+        aes67Control = Self.createAes67Control(txStream: txStream)
         guard let aes67Control else { throw Aes67TransmitError.invalidControlHandle }
         aes67Session = Aes67Session(
           controlHandle: aes67Control,
@@ -643,10 +647,7 @@ final class CaptureController: @unchecked Sendable {
         }
         aes67TransmitController.start(
           interfaceName: interfaceName,
-          channelCount: channelCount,
-          sourceIp: sourceIp,
-          sourceMac: sourceMac,
-          samplesPerPacket: samplesPerPacket,
+          txStream: txStream,
           mtu: Int(interfaceMtu),
           controlAddress: UInt(bitPattern: aes67Control)
         ) { [weak self] snapshot in
@@ -989,13 +990,16 @@ final class CaptureController: @unchecked Sendable {
     }
 
     let channels = Int(selected.channelCount)
-    guard channels > 0, channels <= maximumChannelCount else {
+    guard channels > 0, channels <= maximumChannelCount,
+      let rate = Aes67SampleRate(rawValue: selected.sample_rate)
+    else {
       return Aes67DecodeOutcome(
         samples: nil, info: nil, error: .unsupportedFrameShape, unsupported: true)
     }
 
     var config = aes67StreamConfig(
       from: selected,
+      rate: rate,
       sourceMac: sourceMac,
       sourceIp: sourceIp,
       sequence: 0,
@@ -1046,25 +1050,12 @@ final class CaptureController: @unchecked Sendable {
     return Aes67DecodeOutcome(samples: samples, info: info, error: nil)
   }
 
-  private static func createAes67Control(
-    sourceIp: UInt32,
-    sourceMac: [UInt8],
-    channelCount: Int,
-    samplesPerPacket: Int
-  ) -> Aes67ControlHandle? {
-    let txStream = defaultAes67TxStreamConfig(
-      sourceIp: sourceIp,
-      sourceMac: sourceMac,
-      channelCount: channelCount,
-      samplesPerPacket: samplesPerPacket,
-      sequence: 0,
-      timestamp: 0
-    )
+  private static func createAes67Control(txStream: OscAes67StreamConfig) -> Aes67ControlHandle? {
     var config = OscAes67ControlConfig(
       struct_size: UInt32(MemoryLayout<OscAes67ControlConfig>.size),
-      interface_ip: sourceIp,
-      interface_mac: macTuple(sourceMac),
-      channel_count: UInt32(channelCount),
+      interface_ip: txStream.srcIp,
+      interface_mac: txStream.src_mac,
+      channel_count: txStream.channelCount,
       flags: 1 | 2 | 4,
       rtsp_port: 8554,
       tx_stream: txStream
@@ -1092,46 +1083,37 @@ final class CaptureController: @unchecked Sendable {
     return osc_aes67_control_snapshot(controlHandle, &snapshot) ? snapshot : nil
   }
 
-  fileprivate static func defaultAes67TxStreamConfig(
+  private static func defaultAes67TxStreamConfig(
     sourceIp: UInt32,
     sourceMac: [UInt8],
     channelCount: Int,
-    samplesPerPacket: Int,
-    sequence: UInt32,
-    timestamp: UInt32
+    samplesPerPacket: UInt32,
+    rate: Aes67SampleRate
   ) -> OscAes67StreamConfig {
     OscAes67StreamConfig(
       struct_size: UInt32(MemoryLayout<OscAes67StreamConfig>.size),
       encoding: Aes67Encoding.l24.rawValue,
       channel_count: UInt32(channelCount),
-      samples_per_packet: UInt32(samplesPerPacket),
+      samples_per_packet: samplesPerPacket,
       payload_type: 97,
       ssrc: defaultAes67Ssrc(sourceMac: sourceMac, sourceIp: sourceIp),
-      sequence: sequence,
-      timestamp: timestamp,
+      sequence: 0,
+      timestamp: 0,
       src_ip: sourceIp,
       dst_ip: ipv4AddressValue("239.69.0.2") ?? 0xEF45_0002,
       src_port: 5004,
       dst_port: 5004,
       vlan_tci: 0,
-      flags: 0,
+      flags: rate.streamFlags,
       ttl: 32,
       src_mac: macTuple(sourceMac),
       reserved: 0
     )
   }
 
-  private static func aes67SamplesPerPacket(channelCount: Int, mtu: Int) -> Int? {
-    let fixedBytes = 14 + 20 + 8 + 12
-    for samples in [48, 6]
-    where fixedBytes + channelCount * 3 * samples <= mtu {
-      return samples
-    }
-    return nil
-  }
-
   private static func aes67StreamConfig(
     from stream: OscAes67DiscoveredStream,
+    rate: Aes67SampleRate,
     sourceMac: [UInt8],
     sourceIp: UInt32,
     sequence: UInt32,
@@ -1141,7 +1123,8 @@ final class CaptureController: @unchecked Sendable {
       struct_size: UInt32(MemoryLayout<OscAes67StreamConfig>.size),
       encoding: stream.encoding.rawValue,
       channel_count: stream.channelCount,
-      samples_per_packet: stream.samplesPerPacket == 0 ? 48 : stream.samplesPerPacket,
+      samples_per_packet: stream.samplesPerPacket == 0
+        ? rate.rawValue / 1000 : stream.samplesPerPacket,
       payload_type: stream.payloadType,
       ssrc: stream.ssrc,
       sequence: sequence,
@@ -1151,7 +1134,7 @@ final class CaptureController: @unchecked Sendable {
       src_port: 5004,
       dst_port: stream.dstPort,
       vlan_tci: 0,
-      flags: 0,
+      flags: rate.streamFlags,
       ttl: 32,
       src_mac: macTuple(sourceMac),
       reserved: 0
@@ -1186,7 +1169,8 @@ final class CaptureController: @unchecked Sendable {
       let bytes = Array(raw.prefix { $0 != 0 })
       return String(bytes: bytes, encoding: .utf8) ?? "AES67 stream"
     }
-    return "\(name) \(ipv4AddressText(stream.dstIp)):\(stream.dstPort) \(stream.channelCount)ch"
+    return
+      "\(name) \(ipv4AddressText(stream.dstIp)):\(stream.dstPort) \(stream.channelCount)ch · \(stream.sample_rate / 1000) kHz"
   }
 
   private static func ipv4AddressValue(_ text: String?) -> UInt32? {
@@ -1546,10 +1530,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
 
   func start(
     interfaceName: String,
-    channelCount: Int,
-    sourceIp: UInt32,
-    sourceMac: [UInt8],
-    samplesPerPacket: Int,
+    txStream: OscAes67StreamConfig,
     mtu: Int,
     controlAddress: UInt,
     onSnapshot: @escaping (Aes67TransmitSnapshot) -> Void
@@ -1576,10 +1557,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
       self.transmitLoop(
         runID: runID,
         interfaceName: interfaceName,
-        channelCount: channelCount,
-        sourceIp: sourceIp,
-        sourceMac: sourceMac,
-        samplesPerPacket: samplesPerPacket,
+        txStream: txStream,
         mtu: mtu,
         controlAddress: controlAddress
       )
@@ -1605,10 +1583,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
   private func transmitLoop(
     runID: UUID,
     interfaceName: String,
-    channelCount: Int,
-    sourceIp: UInt32,
-    sourceMac: [UInt8],
-    samplesPerPacket: Int,
+    txStream: OscAes67StreamConfig,
     mtu: Int,
     controlAddress: UInt
   ) {
@@ -1623,17 +1598,18 @@ private final class Aes67TransmitController: @unchecked Sendable {
         pcapLibrary.close(pcap)
       }
       let outputBridge = OutputPCMBridgeReader()
-      var sequence: UInt32 = 0
-      var timestamp: UInt32 = 0
+      var txConfig = txStream
+      let samplesPerPacket = Int(txStream.samplesPerPacket)
+      let channelCount = Int(txStream.channelCount)
+      let rate: Aes67SampleRate =
+        txStream.flags & UInt16(OSC_AES67_STREAM_FLAG_96_KHZ) != 0 ? .khz96 : .khz48
       var pacer = MonotonicPacketPacer(
-        frames: samplesPerPacket, sampleRate: ProtocolProfile.aes67.sampleRate)
+        frames: samplesPerPacket, sampleRate: Double(rate.rawValue))
       var lastPublish = DispatchTime.now().uptimeNanoseconds
       var packetsUntilCancellationCheck = 0
       var worker = Aes67TransmitSnapshot(state: .announcing)
       var pcm = [Float32](repeating: 0, count: channelCount * samplesPerPacket)
       var outFrame = [UInt8](repeating: 0, count: mtu)
-      var txMulticastIp: UInt32 = 0
-      var txPort: UInt16 = 0
 
       while true {
         if packetsUntilCancellationCheck == 0 {
@@ -1647,17 +1623,6 @@ private final class Aes67TransmitController: @unchecked Sendable {
           worker.underrunCount += 1
         }
         worker.outputBridgeAvailable = outputBridge.isAvailable
-
-        var txConfig = CaptureController.defaultAes67TxStreamConfig(
-          sourceIp: sourceIp,
-          sourceMac: sourceMac,
-          channelCount: channelCount,
-          samplesPerPacket: samplesPerPacket,
-          sequence: sequence,
-          timestamp: timestamp
-        )
-        if txMulticastIp != 0 { txConfig.dstIp = txMulticastIp }
-        if txPort != 0 { txConfig.dstPort = txPort }
 
         var outLen: UInt = 0
         var info = OscAes67PacketInfo()
@@ -1682,15 +1647,15 @@ private final class Aes67TransmitController: @unchecked Sendable {
         }
 
         try pcapLibrary.inject(handle: pcap, frame: Data(outFrame.prefix(Int(outLen))))
-        sequence = (sequence &+ 1) & 0xffff
-        timestamp = timestamp &+ UInt32(samplesPerPacket)
+        txConfig.sequence = (txConfig.sequence &+ 1) & 0xffff
+        txConfig.timestamp &+= txConfig.samplesPerPacket
         worker.state = .transmitting
         worker.packetCount += 1
         let now = DispatchTime.now().uptimeNanoseconds
         if now &- lastPublish >= 100_000_000 {
           if let snapshot = CaptureController.aes67ControlSnapshot(controlHandle) {
-            txMulticastIp = snapshot.txMulticastIp
-            txPort = snapshot.txPort
+            if snapshot.txMulticastIp != 0 { txConfig.dstIp = snapshot.txMulticastIp }
+            if snapshot.txPort != 0 { txConfig.dstPort = snapshot.txPort }
           }
           publish(worker, runID: runID)
           lastPublish = now

@@ -45,6 +45,7 @@ typedef struct OpenSoundcardDeviceState {
   size_t pcm_bridge_pending_bytes;
   Float32 pcm_bridge_samples[OPENSOUNDCARD_BRIDGE_READ_SAMPLES];
   UInt32 protocol_profile;
+  Float64 sample_rate;
   UInt32 channel_count;
   UInt32 buffer_frames;
   atomic_uint running_client_count;
@@ -71,6 +72,7 @@ static OpenSoundcardDeviceState g_device = {
     .pcm_bridge_pending_bytes = 0,
     .pcm_bridge_samples = {0},
     .protocol_profile = OPENSOUNDCARD_PROTOCOL_GIGAACE,
+    .sample_rate = OPENSOUNDCARD_GIGAACE_SAMPLE_RATE,
     .channel_count = OPENSOUNDCARD_DEFAULT_CHANNEL_COUNT,
     .buffer_frames = OPENSOUNDCARD_DEFAULT_BUFFER_FRAMES,
     .running_client_count = 0,
@@ -131,6 +133,7 @@ static bool OpenSoundcardIsMainElement(AudioObjectPropertyElement element) {
 typedef struct OpenSoundcardRuntimeConfig {
   bool demo_tone_enabled;
   UInt32 protocol_profile;
+  UInt32 sample_rate;
   UInt32 channel_count;
   UInt32 buffer_frames;
 } OpenSoundcardRuntimeConfig;
@@ -142,12 +145,15 @@ static bool OpenSoundcardProtocolProfileAllowed(UInt32 value) {
          value == OPENSOUNDCARD_PROTOCOL_TUNNEL;
 }
 
-static Float64 OpenSoundcardSampleRateForProfile(UInt32 protocol_profile) {
-  switch (protocol_profile) {
+static Float64
+OpenSoundcardSampleRateForConfig(const OpenSoundcardRuntimeConfig *config) {
+  switch (config->protocol_profile) {
   case OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC:
     return OPENSOUNDCARD_ACE_SAMPLE_RATE;
   case OPENSOUNDCARD_PROTOCOL_AES67:
-    return OPENSOUNDCARD_AES67_SAMPLE_RATE;
+    return config->sample_rate == OPENSOUNDCARD_AES67_HIGH_SAMPLE_RATE
+               ? OPENSOUNDCARD_AES67_HIGH_SAMPLE_RATE
+               : OPENSOUNDCARD_AES67_DEFAULT_SAMPLE_RATE;
   case OPENSOUNDCARD_PROTOCOL_TUNNEL:
     return OPENSOUNDCARD_TUNNEL_SAMPLE_RATE;
   default:
@@ -169,7 +175,7 @@ static OscProtocolProfile OpenSoundcardFFIProfile(UInt32 protocol_profile) {
 }
 
 static Float64 OpenSoundcardActiveSampleRate(void) {
-  return OpenSoundcardSampleRateForProfile(g_device.protocol_profile);
+  return g_device.sample_rate;
 }
 
 static UInt32 OpenSoundcardActiveChannelCount(void) {
@@ -212,7 +218,8 @@ static UInt32 OpenSoundcardParseUInt32(const char *value) {
 
   char *end = NULL;
   const unsigned long parsed = strtoul(value, &end, 10);
-  if (end == value || parsed > UINT32_MAX) {
+  if (end == value || parsed > UINT32_MAX ||
+      end[strspn(end, " \t\r")] != '\0') {
     return 0;
   }
   return (UInt32)parsed;
@@ -342,6 +349,7 @@ static OpenSoundcardRuntimeConfig OpenSoundcardDefaultRuntimeConfig(void) {
   OpenSoundcardRuntimeConfig config = {
       .demo_tone_enabled = false,
       .protocol_profile = OPENSOUNDCARD_PROTOCOL_GIGAACE,
+      .sample_rate = 0, /* Use the profile default for legacy configs. */
       .channel_count = OPENSOUNDCARD_DEFAULT_CHANNEL_COUNT,
       .buffer_frames = OPENSOUNDCARD_DEFAULT_BUFFER_FRAMES,
   };
@@ -370,6 +378,8 @@ OpenSoundcardApplyRuntimeConfigLine(OpenSoundcardRuntimeConfig *config,
   } else if (strcmp(key, "protocol_profile") == 0 &&
              OpenSoundcardProtocolProfileAllowed(parsed)) {
     config->protocol_profile = parsed;
+  } else if (strcmp(key, "sample_rate") == 0) {
+    config->sample_rate = parsed;
   } else if (strcmp(key, "channel_count") == 0 &&
              OpenSoundcardChannelCountAllowed(parsed)) {
     config->channel_count = parsed;
@@ -429,9 +439,11 @@ OpenSoundcardPersistRuntimeConfig(const OpenSoundcardRuntimeConfig *config) {
   char text[OPENSOUNDCARD_CONFIG_TEXT_BYTES];
   const int length = snprintf(
       text, sizeof(text),
-      "protocol_profile=%u\nchannel_count=%u\nbuffer_frames=%u\n",
-      (unsigned)config->protocol_profile, (unsigned)config->channel_count,
-      (unsigned)config->buffer_frames);
+      "protocol_profile=%u\nsample_rate=%u\n"
+      "channel_count=%u\nbuffer_frames=%u\n",
+      (unsigned)config->protocol_profile,
+      (unsigned)OpenSoundcardSampleRateForConfig(config),
+      (unsigned)config->channel_count, (unsigned)config->buffer_frames);
   if (length <= 0 || (size_t)length >= sizeof(text) ||
       strcmp(text, g_device.persisted_config) == 0) {
     return;
@@ -1024,6 +1036,7 @@ bool OpenSoundcardDeviceInitialize(void) {
   const OpenSoundcardRuntimeConfig config =
       OpenSoundcardLoadRuntimeConfig(true);
   g_device.protocol_profile = config.protocol_profile;
+  g_device.sample_rate = OpenSoundcardSampleRateForConfig(&config);
   g_device.channel_count =
       config.protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC
           ? OPENSOUNDCARD_DEFAULT_CHANNEL_COUNT

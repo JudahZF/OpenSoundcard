@@ -14,6 +14,11 @@
 
 #define OSC_AES67_STREAM_FLAG_VLAN_TAGGED (1 << 0)
 
+/**
+ * Use a 96 kHz RTP clock. Streams without this flag use 48 kHz.
+ */
+#define OSC_AES67_STREAM_FLAG_96_KHZ (1 << 1)
+
 #define OSC_AES67_CONTROL_FLAG_ENABLE_SAP (1 << 0)
 
 #define OSC_AES67_CONTROL_FLAG_ENABLE_MDNS (1 << 1)
@@ -323,7 +328,7 @@ enum OscProtocolResult osc_protocol_encode_audio(const struct OscProtocolTxConfi
                                                  uintptr_t *out_len);
 
 /**
- * Return the native sample rate for a protocol profile.
+ * Return the default sample rate for a protocol profile.
  */
 uint32_t osc_protocol_sample_rate(uint32_t profile);
 
@@ -333,6 +338,12 @@ uint32_t osc_protocol_sample_rate(uint32_t profile);
 uint32_t osc_protocol_default_channel_count(uint32_t profile);
 
 uint32_t osc_abi_version(void);
+
+/**
+ * Select L24 frames per packet for the given stream flags and frame budget.
+ * Returns zero if neither 1 ms nor 125 us fits.
+ */
+uint32_t osc_aes67_l24_samples_per_packet(uint16_t flags, uint32_t channel_count, uint32_t mtu);
 
 /**
  * Decode one AES67 RTP packet in an Ethernet/IPv4/UDP frame.

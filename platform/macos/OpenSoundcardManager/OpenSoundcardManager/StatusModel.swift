@@ -25,7 +25,8 @@ final class StatusModel: ObservableObject {
   @Published private(set) var demoToneEnabled = false
   @Published private(set) var diagnosticsExportStatus = "Not exported"
   @Published private(set) var selectedProtocolProfile = ProtocolProfile.gigaAce
-  @Published private(set) var selectedChannelCount: UInt32 = 64
+  @Published private(set) var selectedAes67Rate = Aes67SampleRate.khz48
+  @Published private var preferredChannelCount: UInt32 = 64
   @Published private(set) var selectedBufferFrames: UInt32 = 256
   @Published private(set) var autoStartCapture = false
   @Published var abletonValidationNotes = ""
@@ -48,11 +49,11 @@ final class StatusModel: ObservableObject {
       ? "No interface selected"
       : settings.selectedInterfaceID
     selectedProtocolProfile = settings.protocolProfile
-    selectedChannelCount = settings.channelCount.value
+    selectedAes67Rate = settings.aes67Rate
+    preferredChannelCount = settings.channelCount.value
     selectedBufferFrames = settings.bufferFrames.value
     autoStartCapture = settings.autoStartCapture
 
-    publishRuntimeConfig()
     refreshInstallState()
     refreshCaptureInterfaces()
     poll()
@@ -129,7 +130,7 @@ final class StatusModel: ObservableObject {
   }
 
   var selectedSampleRateText: String {
-    "\(Int(selectedProtocolProfile.sampleRate / 1000)) kHz"
+    "\(Int(currentSettings.sampleRate / 1000)) kHz"
   }
 
   var inputChannelsText: String {
@@ -172,7 +173,7 @@ final class StatusModel: ObservableObject {
 
   var selectedLatencyText: String {
     BufferFrameSetting(value: selectedBufferFrames).latencyText(
-      sampleRate: selectedProtocolProfile.sampleRate)
+      sampleRate: currentSettings.sampleRate)
   }
 
   var activeLatencyText: String {
@@ -197,7 +198,7 @@ final class StatusModel: ObservableObject {
     return activeProtocolProfile != selectedProtocolProfile
       || activeChannelCount != selectedChannelCount
       || activeBufferFrames != selectedBufferFrames
-      || Int(activeSampleRate.rounded()) != Int(selectedProtocolProfile.sampleRate)
+      || Int(activeSampleRate.rounded()) != Int(currentSettings.sampleRate)
   }
 
   var protocolProfiles: [ProtocolProfile] {
@@ -205,7 +206,15 @@ final class StatusModel: ObservableObject {
   }
 
   var channelCountSettings: [ChannelCountSetting] {
-    ChannelCountSetting.all
+    guard selectedProtocolProfile == .aes67 else { return ChannelCountSetting.all }
+    let mtu = selectedCaptureInterface?.mtu ?? 1500
+    return ChannelCountSetting.all.filter {
+      osc_aes67_l24_samples_per_packet(selectedAes67Rate.streamFlags, $0.value, mtu) > 0
+    }
+  }
+
+  var selectedChannelCount: UInt32 {
+    min(preferredChannelCount, channelCountSettings.last?.value ?? preferredChannelCount)
   }
 
   var bufferFrameSettings: [BufferFrameSetting] {
@@ -495,7 +504,7 @@ final class StatusModel: ObservableObject {
     selectedProtocolProfile = profile
     syncStageboxStatus()
     if profile == .aceClassic {
-      selectedChannelCount = profile.inputChannelCount
+      preferredChannelCount = profile.inputChannelCount
       stageboxController.stop()
     } else if profile == .aes67 || profile == .tunnel {
       stageboxController.stop()
@@ -503,15 +512,21 @@ final class StatusModel: ObservableObject {
     persistSettings()
   }
 
+  func selectAes67Rate(_ rate: Aes67SampleRate) {
+    guard selectedProtocolProfile == .aes67, !isRunning else { return }
+    selectedAes67Rate = rate
+    persistSettings()
+  }
+
   func selectChannelCount(_ channelCount: UInt32) {
     guard selectedProtocolProfile != .aceClassic else {
-      selectedChannelCount = selectedProtocolProfile.inputChannelCount
+      preferredChannelCount = selectedProtocolProfile.inputChannelCount
       persistSettings()
       return
     }
 
     let setting = ChannelCountSetting(value: channelCount)
-    selectedChannelCount = setting.value
+    preferredChannelCount = setting.value
     persistSettings()
   }
 
@@ -527,6 +542,7 @@ final class StatusModel: ObservableObject {
   }
 
   func refreshCaptureInterfaces() {
+    defer { publishRuntimeConfig() }
     switch captureController.listInterfaces() {
     case .success(let interfaces):
       captureInterfaces = interfaces
@@ -560,6 +576,7 @@ final class StatusModel: ObservableObject {
     captureController.start(
       interfaceName: selectedInterfaceID,
       profile: selectedProtocolProfile,
+      aes67Rate: selectedAes67Rate,
       channelCount: captureBridgeChannelCount,
       sourceIpAddress: selectedCaptureInterfaceIPv4,
       sourceMacAddress: selectedCaptureInterface?.macAddress
@@ -792,7 +809,7 @@ final class StatusModel: ObservableObject {
   }
 
   private var activeSampleRate: Double {
-    bridgeConnected ? status.sampleRate : selectedProtocolProfile.sampleRate
+    bridgeConnected ? status.sampleRate : currentSettings.sampleRate
   }
 
   private var activeProtocolProfile: ProtocolProfile {
@@ -830,7 +847,8 @@ final class StatusModel: ObservableObject {
     ManagerSettings(
       selectedInterfaceID: selectedInterfaceID,
       protocolProfile: selectedProtocolProfile,
-      channelCount: ChannelCountSetting(value: selectedChannelCount),
+      aes67Rate: selectedAes67Rate,
+      channelCount: ChannelCountSetting(value: preferredChannelCount),
       bufferFrames: BufferFrameSetting(value: selectedBufferFrames),
       autoStartCapture: autoStartCapture
     )
@@ -842,7 +860,10 @@ final class StatusModel: ObservableObject {
   }
 
   private func publishRuntimeConfig() {
-    halBridge.writeRuntimeConfig(settings: currentSettings, demoToneEnabled: demoToneEnabled)
+    // Keep the user's channel preference when a higher rate needs smaller packets.
+    var applied = currentSettings
+    applied.channelCount = ChannelCountSetting(value: selectedChannelCount)
+    halBridge.writeRuntimeConfig(settings: applied, demoToneEnabled: demoToneEnabled)
   }
 
   private var selectedInterfaceDiagnosticsText: String {
@@ -946,7 +967,7 @@ extension EngineStatus {
   fileprivate static var empty: EngineStatus {
     EngineStatus(
       state: .stopped,
-      sampleRate: ProtocolProfile.gigaAce.sampleRate,
+      sampleRate: ProtocolProfile.gigaAce.defaultSampleRate,
       channelCount: 64,
       capacityFrames: 256,
       readIndex: 0,
@@ -968,6 +989,10 @@ extension EngineStatus {
 struct ManagerSettings: Equatable {
   var selectedInterfaceID: String
   var protocolProfile: ProtocolProfile
+  var aes67Rate: Aes67SampleRate
+  var sampleRate: Double {
+    protocolProfile == .aes67 ? Double(aes67Rate.rawValue) : protocolProfile.defaultSampleRate
+  }
   var channelCount: ChannelCountSetting
   var bufferFrames: BufferFrameSetting
   var autoStartCapture: Bool
@@ -979,6 +1004,8 @@ struct ManagerSettings: Equatable {
     return ManagerSettings(
       selectedInterfaceID: defaults.string(forKey: Keys.selectedInterfaceID) ?? "",
       protocolProfile: ProtocolProfile(rawValue: Int32(savedProtocol)) ?? .gigaAce,
+      aes67Rate: UInt32(exactly: defaults.integer(forKey: Keys.aes67Rate))
+        .flatMap(Aes67SampleRate.init(rawValue:)) ?? .khz48,
       channelCount: ChannelCountSetting(value: Self.unsigned(savedChannelCount)),
       bufferFrames: BufferFrameSetting(value: Self.unsigned(savedBufferFrames)),
       autoStartCapture: defaults.bool(forKey: Keys.autoStartCapture)
@@ -988,6 +1015,7 @@ struct ManagerSettings: Equatable {
   func save(defaults: UserDefaults = .standard) {
     defaults.set(selectedInterfaceID, forKey: Keys.selectedInterfaceID)
     defaults.set(Int(protocolProfile.rawValue), forKey: Keys.protocolProfile)
+    defaults.set(Int(aes67Rate.rawValue), forKey: Keys.aes67Rate)
     defaults.set(Int(channelCount.value), forKey: Keys.channelCount)
     defaults.set(Int(bufferFrames.value), forKey: Keys.bufferFrames)
     defaults.set(autoStartCapture, forKey: Keys.autoStartCapture)
@@ -996,6 +1024,7 @@ struct ManagerSettings: Equatable {
   private enum Keys {
     static let selectedInterfaceID = "OpenSoundcard.SelectedInterfaceID"
     static let protocolProfile = "OpenSoundcard.ProtocolProfile"
+    static let aes67Rate = "OpenSoundcard.AES67SampleRate"
     static let channelCount = "OpenSoundcard.ChannelCount"
     static let bufferFrames = "OpenSoundcard.BufferFrames"
     static let autoStartCapture = "OpenSoundcard.AutoStartCapture"

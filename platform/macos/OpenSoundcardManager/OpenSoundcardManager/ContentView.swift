@@ -126,6 +126,22 @@ private struct SettingsSection: View {
       .pickerStyle(.segmented)
       .disabled(statusModel.isRunning)
 
+      if statusModel.selectedProtocolProfile == .aes67 {
+        Picker(
+          "Sample Rate",
+          selection: Binding(
+            get: { statusModel.selectedAes67Rate },
+            set: { statusModel.selectAes67Rate($0) }
+          )
+        ) {
+          ForEach(Aes67SampleRate.allCases, id: \.self) { rate in
+            Text("\(rate.rawValue / 1000) kHz").tag(rate)
+          }
+        }
+        .pickerStyle(.segmented)
+        .disabled(statusModel.isRunning)
+      }
+
       Picker(
         "Channels",
         selection: Binding(
@@ -166,7 +182,11 @@ private struct SettingsSection: View {
       if statusModel.selectedProtocolProfile == .tunnel {
         StatusRow(label: "PTP ports", value: "15319 / 15320")
       }
-      StatusRow(label: "Sample Rate", value: statusModel.selectedSampleRateText)
+      if statusModel.selectedProtocolProfile != .aes67 {
+        StatusRow(label: "Sample Rate", value: statusModel.selectedSampleRateText)
+      } else if let maximum = statusModel.channelCountSettings.last, maximum.value < 64 {
+        StatusRow(label: "Interface MTU limit", value: "\(maximum.value) channels")
+      }
       StatusRow(label: "Encoding", value: statusModel.encodingText)
       StatusRow(label: "Target Input Channels", value: statusModel.selectedInputChannelsText)
       StatusRow(label: "Target Output Channels", value: statusModel.selectedOutputChannelsText)

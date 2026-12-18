@@ -11,6 +11,10 @@ open target/macos/DerivedData/Build/Products/Release/OpenSoundcardManager.app
 
 1. Select the protocol, channel count, target buffer and network interface.
    For gigaACE use a dedicated Ethernet adapter. AES67 and Tunnel need IPv4.
+   For AES67, choose **48 kHz** or **96 kHz** to match the peer. Both
+   directions use that rate. At 96 kHz the manager limits the channel
+   picker to 32 on a 1,500-byte interface. It remembers your previous
+   channel count when you switch back.
    The packet capture profiles require read/write access to the Mac's BPF
    devices. Tunnel opens UDP sockets directly.
 2. Close audio applications before installing. The installer replaces the

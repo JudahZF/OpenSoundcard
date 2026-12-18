@@ -13,6 +13,8 @@ use crate::rtp::{self, RtpBuildConfig};
 use crate::rtsp::{self, SessionTarget, Sessions};
 use crate::sap::{SapKind, SapListener, SapPacket, SapSender, SAP_GROUP, SAP_PORT};
 use crate::sdp::AudioStream;
+use crate::SampleRate;
+use quanta_aes67::time::PacketTime;
 
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
 const LISTEN_TICK: Duration = Duration::from_millis(500);
@@ -37,6 +39,7 @@ impl DiscoverySource {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StreamConfig {
     pub encoding: Encoding,
+    pub sample_rate: SampleRate,
     pub channel_count: u8,
     pub samples_per_packet: u16,
     pub payload_type: u8,
@@ -56,6 +59,7 @@ impl StreamConfig {
     pub fn default_tx(src_mac: [u8; 6], src_ip: Ipv4Addr, channel_count: u8) -> Self {
         Self {
             encoding: Encoding::L24,
+            sample_rate: SampleRate::Hz48000,
             channel_count: channel_count.clamp(1, crate::MAX_CHANNELS),
             samples_per_packet: crate::DEFAULT_SAMPLES_PER_PACKET,
             payload_type: crate::DEFAULT_PAYLOAD_TYPE,
@@ -72,9 +76,12 @@ impl StreamConfig {
         }
     }
 
+    /// A stream at a rate this crate does not support falls back to 48 kHz;
+    /// [`Control`] never selects such a stream.
     pub fn from_audio_stream(stream: &AudioStream, src_mac: [u8; 6], ssrc: u32) -> Self {
         Self {
             encoding: stream.encoding,
+            sample_rate: SampleRate::from_hz(stream.sample_rate).unwrap_or(SampleRate::Hz48000),
             channel_count: stream.channels.clamp(1, crate::MAX_CHANNELS),
             samples_per_packet: stream.samples_per_packet(),
             payload_type: stream.payload_type,
@@ -97,6 +104,7 @@ impl StreamConfig {
             self.vlan_tci.is_some(),
             self.encoding,
             self.channel_count,
+            self.sample_rate,
         )?;
         Ok(())
     }
@@ -242,6 +250,14 @@ impl State {
 
     fn upsert(&mut self, stream: AudioStream, source_ip: Ipv4Addr, source: DiscoverySource) {
         let key = (stream.dst_addr, stream.dst_port);
+        // An announcement describes the flow better than an RTP guess.
+        if self
+            .observed_fallback
+            .as_ref()
+            .is_some_and(|fallback| (fallback.stream.dst_addr, fallback.stream.dst_port) == key)
+        {
+            self.observed_fallback = None;
+        }
         let entry = self
             .discovered_by_flow
             .entry(key)
@@ -275,6 +291,7 @@ impl State {
     fn selected_stream(&self) -> Option<DiscoveredStream> {
         self.discovered_by_flow
             .values()
+            .filter(|stream| stream.stream.sample_rate == self.tx_stream.sample_rate.hz())
             .min_by_key(|stream| {
                 (
                     priority(stream.discovery_sources),
@@ -319,17 +336,17 @@ impl State {
     }
 
     fn resolve_tx_conflict(&mut self) {
-        let Some(selected) = self.selected_stream() else {
-            return;
-        };
-        if self.tx_stream.dst_ip != selected.stream.dst_addr {
-            return;
-        }
-        self.tx_stream.dst_ip = next_free_multicast(self.tx_stream.dst_ip, |candidate| {
+        // A stream at a different rate still owns its multicast group.
+        let in_use = |candidate| {
             self.discovered_by_flow
                 .values()
+                .chain(self.observed_fallback.iter())
                 .any(|stream| stream.stream.dst_addr == candidate)
-        });
+        };
+        if !in_use(self.tx_stream.dst_ip) {
+            return;
+        }
+        self.tx_stream.dst_ip = next_free_multicast(self.tx_stream.dst_ip, in_use);
         self.local_sdp = local_audio_stream_from_tx(self.tx_stream).to_sdp();
     }
 }
@@ -478,8 +495,16 @@ impl Control {
             return Ok(Some(selected.clone()));
         }
 
+        // An announced flow at another rate is a mismatch, not a fallback.
+        if state
+            .discovered_by_flow
+            .contains_key(&(udp.dst_ip, udp.dst_port))
+        {
+            return Err(ControlError::StreamMismatch);
+        }
         if state.observed_fallback.is_none() {
-            if let Some(stream) = observed_stream_from_rtp(&udp, &rtp) {
+            if let Some(stream) = observed_stream_from_rtp(&udp, &rtp, state.tx_stream.sample_rate)
+            {
                 state.observed_fallback = Some(stream);
                 state.resolve_tx_conflict();
             }
@@ -711,7 +736,7 @@ pub fn decode_packet(
         output,
     )?;
     Ok(PacketInfo {
-        sample_rate: crate::AES67_SAMPLE_RATE,
+        sample_rate: config.sample_rate.hz(),
         channel_count: config.channel_count,
         frame_count: frame_count as u16,
         encoding: config.encoding,
@@ -781,7 +806,7 @@ pub fn encode_packet(
     Ok((
         len,
         PacketInfo {
-            sample_rate: crate::AES67_SAMPLE_RATE,
+            sample_rate: config.sample_rate.hz(),
             channel_count: config.channel_count,
             frame_count: frame_count as u16,
             encoding: config.encoding,
@@ -822,15 +847,18 @@ pub fn select_samples_per_packet(
     vlan_tagged: bool,
     encoding: Encoding,
     channel_count: u8,
+    sample_rate: SampleRate,
 ) -> Result<u16, ControlError> {
-    for samples in [48, 6] {
+    let [one_ms, short] = [PacketTime::Ms1, PacketTime::Us125]
+        .map(|packet_time| packet_time.frames(sample_rate) as u16);
+    for samples in [one_ms, short] {
         if packet_frame_len(vlan_tagged, encoding, channel_count, samples)? <= mtu {
             return Ok(samples);
         }
     }
     Err(ControlError::MtuTooSmall {
         mtu,
-        required: packet_frame_len(vlan_tagged, encoding, channel_count, 6)?,
+        required: packet_frame_len(vlan_tagged, encoding, channel_count, short)?,
     })
 }
 
@@ -871,20 +899,25 @@ fn local_audio_stream_from_tx(tx: StreamConfig) -> AudioStream {
     stream.ttl = tx.ttl;
     stream.payload_type = tx.payload_type;
     stream.encoding = tx.encoding;
+    stream.sample_rate = tx.sample_rate.hz();
     stream.channels = tx.channel_count;
-    stream.ptime_ms = tx.samples_per_packet as f32 * 1000.0 / crate::AES67_SAMPLE_RATE as f32;
+    stream.ptime_ms = tx.samples_per_packet as f32 * 1000.0 / tx.sample_rate.hz() as f32;
     stream
 }
 
 fn observed_stream_from_rtp(
     udp: &crate::packet::UdpFrame<'_>,
     rtp: &crate::rtp::RtpPacket<'_>,
+    sample_rate: SampleRate,
 ) -> Option<DiscoveredStream> {
     if !udp.dst_ip.is_multicast() {
         return None;
     }
-    let (encoding, channels) = infer_encoding_and_channels(rtp.payload)?;
+    // A bare RTP flow does not say its rate, so assume the configured one.
+    let (encoding, channels) =
+        infer_encoding_and_channels(rtp.payload, PacketTime::Ms1.frames(sample_rate))?;
     let mut stream = AudioStream::new("Observed AES67 RTP", udp.src_ip, udp.dst_ip);
+    stream.sample_rate = sample_rate.hz();
     stream.dst_port = udp.dst_port;
     stream.payload_type = rtp.header.payload_type;
     stream.encoding = encoding;
@@ -900,10 +933,10 @@ fn observed_stream_from_rtp(
     })
 }
 
-fn infer_encoding_and_channels(payload: &[u8]) -> Option<(Encoding, u8)> {
+fn infer_encoding_and_channels(payload: &[u8], frames: usize) -> Option<(Encoding, u8)> {
     for encoding in [Encoding::L24, Encoding::L16, Encoding::L32] {
         let sample_bytes = encoding.bytes_per_sample();
-        let bytes_per_channel = crate::DEFAULT_SAMPLES_PER_PACKET as usize * sample_bytes;
+        let bytes_per_channel = frames * sample_bytes;
         if payload.len().is_multiple_of(bytes_per_channel) {
             let channels = payload.len() / bytes_per_channel;
             if (1..=crate::MAX_CHANNELS as usize).contains(&channels) {
@@ -1001,21 +1034,28 @@ mod tests {
     #[test]
     fn mtu_selection_uses_one_ms_when_it_fits_and_125_us_otherwise() {
         assert_eq!(
-            select_samples_per_packet(1500, false, Encoding::L24, 2).unwrap(),
+            select_samples_per_packet(1500, false, Encoding::L24, 2, SampleRate::Hz48000).unwrap(),
             48
         );
         assert_eq!(
-            select_samples_per_packet(1500, false, Encoding::L24, 8).unwrap(),
+            select_samples_per_packet(1500, false, Encoding::L24, 8, SampleRate::Hz48000).unwrap(),
             48
         );
         for channels in [16, 32, 64] {
             assert_eq!(
-                select_samples_per_packet(1500, false, Encoding::L24, channels).unwrap(),
+                select_samples_per_packet(
+                    1500,
+                    false,
+                    Encoding::L24,
+                    channels,
+                    SampleRate::Hz48000
+                )
+                .unwrap(),
                 6
             );
         }
         assert!(matches!(
-            select_samples_per_packet(1200, true, Encoding::L32, 64),
+            select_samples_per_packet(1200, true, Encoding::L32, 64, SampleRate::Hz48000),
             Err(ControlError::MtuTooSmall { .. })
         ));
     }
@@ -1112,6 +1152,96 @@ mod tests {
             streams[0].discovery_sources,
             DiscoverySource::Sap.bits() | DiscoverySource::MdnsRtsp.bits()
         );
+    }
+
+    fn config_96k() -> ControlConfig {
+        let mut config = config();
+        config.tx_stream.sample_rate = SampleRate::Hz96000;
+        config.tx_stream.fit_to_mtu(1500).unwrap();
+        config
+    }
+
+    #[test]
+    fn mtu_selection_scales_frames_with_sample_rate() {
+        let at_96k = |channels| {
+            select_samples_per_packet(1500, false, Encoding::L24, channels, SampleRate::Hz96000)
+        };
+        assert_eq!(at_96k(2).unwrap(), 96);
+        assert_eq!(at_96k(8).unwrap(), 12);
+        assert_eq!(at_96k(32).unwrap(), 12);
+        assert!(matches!(at_96k(64), Err(ControlError::MtuTooSmall { .. })));
+    }
+
+    #[test]
+    fn packet_info_and_tx_sdp_carry_96k() {
+        let config = config_96k();
+        let tx = config.tx_stream;
+        let input = vec![0.25; tx.samples_per_packet as usize * 2];
+        let mut packet = vec![0; 2048];
+        let (len, info) = encode_packet(&tx, &input, 96, &mut packet).unwrap();
+        assert_eq!(info.sample_rate, 96_000);
+        let mut output = vec![0.0; input.len()];
+        let info = decode_packet(&tx, &packet[..len], &mut output).unwrap();
+        assert_eq!((info.sample_rate, info.frame_count), (96_000, 96));
+
+        let sdp = Control::new(config).state.lock().unwrap().local_sdp.clone();
+        assert!(sdp.contains("L24/96000/2\r\n"), "{sdp}");
+        assert!(sdp.contains("a=ptime:1\r\n"), "{sdp}");
+    }
+
+    #[test]
+    fn selection_skips_announced_streams_at_another_rate() {
+        let control = Control::new(config_96k());
+        let mut stream = AudioStream::new(
+            "48k Line",
+            Ipv4Addr::new(192, 168, 1, 20),
+            control.snapshot().tx_stream.dst_ip,
+        );
+        control.register_discovered(stream.clone(), stream.origin_addr, DiscoverySource::Sap);
+        assert!(control.selected_stream().is_none());
+        assert_eq!(control.discovered_streams().len(), 1);
+        assert_ne!(control.snapshot().tx_stream.dst_ip, stream.dst_addr);
+
+        // RTP on the announced 48 kHz flow is not an observed fallback.
+        let mut tx = StreamConfig::default_tx([2, 0, 0, 0, 0, 2], stream.origin_addr, 2);
+        tx.dst_ip = stream.dst_addr;
+        let mut packet = [0; 1500];
+        let (len, _) = encode_packet(&tx, &[0.0; 96], 48, &mut packet).unwrap();
+        assert!(matches!(
+            control.observe_packet(&packet[..len]),
+            Err(ControlError::StreamMismatch)
+        ));
+        assert!(control.selected_stream().is_none());
+
+        stream.session_name = "96k Line".into();
+        stream.dst_addr = Ipv4Addr::new(239, 69, 0, 31);
+        stream.sample_rate = 96_000;
+        control.register_discovered(stream.clone(), stream.origin_addr, DiscoverySource::Sap);
+        assert_eq!(control.selected_stream().unwrap().session_name, "96k Line");
+    }
+
+    #[test]
+    fn observed_fallback_uses_configured_rate() {
+        let control = Control::new(config_96k());
+        let mut tx = config_96k().tx_stream;
+        tx.src_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let mut packet = [0; 1500];
+        let (len, _) = encode_packet(&tx, &[0.0; 192], 96, &mut packet).unwrap();
+        let observed = control.observe_packet(&packet[..len]).unwrap().unwrap();
+        assert_eq!(observed.stream.sample_rate, 96_000);
+        assert_eq!(observed.stream.channels, 2);
+        assert_eq!(observed.stream.samples_per_packet(), 96);
+        assert_eq!(
+            observed.stream_config([0; 6]).sample_rate,
+            SampleRate::Hz96000
+        );
+
+        // A later announcement for the same flow replaces the RTP guess.
+        let mut announced = observed.stream.clone();
+        announced.session_name = "Announced".into();
+        control.register_discovered(announced, tx.src_ip, DiscoverySource::Sap);
+        assert_eq!(control.discovered_streams().len(), 1);
+        assert_eq!(control.snapshot().discovery_source, DiscoverySource::Sap);
     }
 
     #[test]

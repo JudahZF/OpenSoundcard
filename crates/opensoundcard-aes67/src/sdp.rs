@@ -142,10 +142,11 @@ pub fn from_sdp(sdp: &str) -> Result<AudioStream, SdpError> {
         .encoding_params
         .unwrap_or(1)
         .clamp(1, crate::MAX_CHANNELS as i32) as u8;
-    let sample_rate = rtpmap.clock_rate.max(0) as u32;
-    if sample_rate != crate::AES67_SAMPLE_RATE {
-        return Err(SdpError::Unsupported(format!("sample rate {sample_rate}")));
-    }
+    let sample_rate = u32::try_from(rtpmap.clock_rate)
+        .ok()
+        .and_then(crate::SampleRate::from_hz)
+        .ok_or_else(|| SdpError::Unsupported(format!("sample rate {}", rtpmap.clock_rate)))?
+        .hz();
     let ptime_ms = attrs(media, &session)
         .find_map(|attr| match attr {
             Attribute::Ptime(value) => Some(*value),
@@ -297,13 +298,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_multicast_or_non_48k() {
+    fn parses_96k_and_rejects_non_multicast_or_other_rates() {
         let sdp = stream().to_sdp().replace("239.69.0.2", "192.168.1.30");
         assert!(matches!(
             AudioStream::from_sdp(&sdp),
             Err(SdpError::Unsupported(_))
         ));
-        let sdp = stream().to_sdp().replace("L24/48000/8", "L24/96000/8");
+        let mut high = stream();
+        high.sample_rate = 96_000;
+        let sdp = high.to_sdp();
+        assert!(sdp.contains("a=rtpmap:97 L24/96000/8\r\n"));
+        let parsed = AudioStream::from_sdp(&sdp).unwrap();
+        assert_eq!(parsed, high);
+        assert_eq!(parsed.samples_per_packet(), 96);
+
+        let sdp = stream().to_sdp().replace("L24/48000/8", "L24/44100/8");
         assert!(matches!(
             AudioStream::from_sdp(&sdp),
             Err(SdpError::Unsupported(_))

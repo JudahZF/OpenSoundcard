@@ -200,6 +200,8 @@ pub struct OscAes67DiscoveredStream {
 }
 
 pub const OSC_AES67_STREAM_FLAG_VLAN_TAGGED: u16 = 1 << 0;
+/// Use a 96 kHz RTP clock. Streams without this flag use 48 kHz.
+pub const OSC_AES67_STREAM_FLAG_96_KHZ: u16 = 1 << 1;
 pub const OSC_AES67_CONTROL_FLAG_ENABLE_SAP: u32 = 1 << 0;
 pub const OSC_AES67_CONTROL_FLAG_ENABLE_MDNS: u32 = 1 << 1;
 pub const OSC_AES67_CONTROL_FLAG_ENABLE_RTSP: u32 = 1 << 2;
@@ -343,6 +345,14 @@ fn encoding_to_ffi(encoding: Encoding) -> OscAes67Encoding {
     }
 }
 
+fn aes67_sample_rate(flags: u16) -> aes67::SampleRate {
+    if flags & OSC_AES67_STREAM_FLAG_96_KHZ != 0 {
+        aes67::SampleRate::Hz96000
+    } else {
+        aes67::SampleRate::Hz48000
+    }
+}
+
 fn stream_config_from_ffi(config: &OscAes67StreamConfig) -> Option<StreamConfig> {
     if config.struct_size < std::mem::size_of::<OscAes67StreamConfig>() as u32
         || config.channel_count == 0
@@ -357,6 +367,7 @@ fn stream_config_from_ffi(config: &OscAes67StreamConfig) -> Option<StreamConfig>
 
     Some(StreamConfig {
         encoding: encoding_from_ffi(config.encoding)?,
+        sample_rate: aes67_sample_rate(config.flags),
         channel_count: config.channel_count as u8,
         samples_per_packet: config.samples_per_packet as u16,
         payload_type: config.payload_type as u8,
@@ -708,7 +719,7 @@ pub unsafe extern "C" fn osc_protocol_encode_audio(
     }
 }
 
-/// Return the native sample rate for a protocol profile.
+/// Return the default sample rate for a protocol profile.
 #[no_mangle]
 pub extern "C" fn osc_protocol_sample_rate(profile: u32) -> u32 {
     match profile_to_protocol(profile) {
@@ -735,6 +746,27 @@ pub extern "C" fn osc_protocol_default_channel_count(profile: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn osc_abi_version() -> u32 {
     OSC_ABI_VERSION
+}
+
+/// Select L24 frames per packet for the given stream flags and frame budget.
+/// Returns zero if neither 1 ms nor 125 us fits.
+#[no_mangle]
+pub extern "C" fn osc_aes67_l24_samples_per_packet(
+    flags: u16,
+    channel_count: u32,
+    mtu: u32,
+) -> u32 {
+    if !(1..=u32::from(aes67::MAX_CHANNELS)).contains(&channel_count) {
+        return 0;
+    }
+    aes67_control::select_samples_per_packet(
+        mtu as usize,
+        flags & OSC_AES67_STREAM_FLAG_VLAN_TAGGED != 0,
+        Encoding::L24,
+        channel_count as u8,
+        aes67_sample_rate(flags),
+    )
+    .map_or(0, u32::from)
 }
 
 /// Decode one AES67 RTP packet in an Ethernet/IPv4/UDP frame.
@@ -1341,6 +1373,18 @@ mod tests {
         let response = unsafe { response.assume_init() };
         assert_eq!(response.known_avantis_mac, 1);
         assert_eq!(response.allen_heath_oui, 1);
+    }
+
+    #[test]
+    fn aes67_packet_budget_uses_the_stream_clock() {
+        let frames = osc_aes67_l24_samples_per_packet;
+        let high_rate = OSC_AES67_STREAM_FLAG_96_KHZ;
+        assert_eq!(frames(0, 8, 1500), 48);
+        assert_eq!(frames(0, 64, 1500), 6);
+        assert_eq!(frames(high_rate, 2, 1500), 96);
+        assert_eq!(frames(high_rate, 8, 1500), 12);
+        assert_eq!(frames(high_rate, 32, 1500), 12);
+        assert_eq!(frames(high_rate, 64, 1500), 0);
     }
 
     #[test]
