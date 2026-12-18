@@ -36,6 +36,7 @@ enum {
 #define OPENSOUNDCARD_BRIDGE_READ_BYTES                                        \
   (OPENSOUNDCARD_BRIDGE_READ_SAMPLES * sizeof(Float32))
 #define OPENSOUNDCARD_BRIDGE_DRAIN_READ_LIMIT 8
+#define OPENSOUNDCARD_INPUT_RESET_PENDING UINT_FAST64_MAX
 #define OPENSOUNDCARD_RING_PERIOD_COUNT ((UInt32)4)
 #define OPENSOUNDCARD_STATUS_INTERVAL_SECONDS 0.1
 #define OPENSOUNDCARD_CONFIG_TEXT_BYTES 512
@@ -50,6 +51,7 @@ typedef struct OpenSoundcardDeviceState {
   int pcm_bridge_fd;
   int output_pcm_bridge_fd;
   size_t pcm_bridge_pending_bytes;
+  bool discard_partial_frame;
   Float32 pcm_bridge_samples[OPENSOUNDCARD_BRIDGE_READ_SAMPLES];
   size_t output_offset;
   size_t output_pending_bytes;
@@ -59,6 +61,7 @@ typedef struct OpenSoundcardDeviceState {
   UInt32 channel_count;
   UInt32 buffer_frames;
   atomic_uint running_client_count;
+  atomic_uint_fast64_t input_discard_before;
   atomic_bool demo_tone_enabled;
   atomic_bool bridge_stop;
   pthread_t bridge_thread;
@@ -222,18 +225,20 @@ static bool OpenSoundcardBufferFramesAllowed(UInt32 value) {
          value == 1024 || value == 2048;
 }
 
-static UInt32 OpenSoundcardParseUInt32(const char *value) {
-  if (value == NULL || *value == '\0') {
-    return 0;
+static bool OpenSoundcardParseUInt32(const char *value, UInt32 *out_value) {
+  value += strspn(value, " \t");
+  if (*value < '0' || *value > '9') {
+    return false;
   }
 
   char *end = NULL;
   const unsigned long parsed = strtoul(value, &end, 10);
   if (end == value || parsed > UINT32_MAX ||
       end[strspn(end, " \t\r")] != '\0') {
-    return 0;
+    return false;
   }
-  return (UInt32)parsed;
+  *out_value = (UInt32)parsed;
+  return true;
 }
 
 static void OpenSoundcardClosePcmBridge(void);
@@ -367,37 +372,32 @@ static OpenSoundcardRuntimeConfig OpenSoundcardDefaultRuntimeConfig(void) {
   return config;
 }
 
-static void
+static bool
 OpenSoundcardApplyRuntimeConfigLine(OpenSoundcardRuntimeConfig *config,
                                     char *line) {
-  if (config == NULL || line == NULL) {
-    return;
-  }
-
   char *separator = strchr(line, '=');
   if (separator == NULL) {
-    return;
+    return false;
   }
 
   *separator = '\0';
   const char *key = line;
   const char *value = separator + 1;
-  const UInt32 parsed = OpenSoundcardParseUInt32(value);
-
   if (strcmp(key, "demo_tone_enabled") == 0) {
-    config->demo_tone_enabled = parsed != 0;
-  } else if (strcmp(key, "protocol_profile") == 0 &&
-             OpenSoundcardProtocolProfileAllowed(parsed)) {
-    config->protocol_profile = parsed;
+    UInt32 enabled;
+    config->demo_tone_enabled =
+        OpenSoundcardParseUInt32(value, &enabled) && enabled != 0;
+  } else if (strcmp(key, "protocol_profile") == 0) {
+    return OpenSoundcardParseUInt32(value, &config->protocol_profile);
   } else if (strcmp(key, "sample_rate") == 0) {
-    config->sample_rate = parsed;
-  } else if (strcmp(key, "channel_count") == 0 &&
-             OpenSoundcardChannelCountAllowed(parsed)) {
-    config->channel_count = parsed;
-  } else if (strcmp(key, "buffer_frames") == 0 &&
-             OpenSoundcardBufferFramesAllowed(parsed)) {
-    config->buffer_frames = parsed;
+    return OpenSoundcardParseUInt32(value, &config->sample_rate) &&
+           config->sample_rate != 0;
+  } else if (strcmp(key, "channel_count") == 0) {
+    return OpenSoundcardParseUInt32(value, &config->channel_count);
+  } else if (strcmp(key, "buffer_frames") == 0) {
+    return OpenSoundcardParseUInt32(value, &config->buffer_frames);
   }
+  return true;
 }
 
 /* Reads a small regular config file owned by an allowed UID and parses it. */
@@ -421,16 +421,29 @@ static bool OpenSoundcardReadRuntimeConfig(int dir_fd, const char *name,
   char buffer[OPENSOUNDCARD_CONFIG_TEXT_BYTES];
   const ssize_t result = read(fd, buffer, sizeof(buffer) - 1);
   close(fd);
-  if (result <= 0) {
+  if (result <= 0 || result != status.st_size ||
+      memchr(buffer, '\0', (size_t)result) != NULL) {
     return false;
   }
   buffer[result] = '\0';
 
+  OpenSoundcardRuntimeConfig parsed = {.protocol_profile = UINT32_MAX};
   char *saveptr = NULL;
   for (char *line = strtok_r(buffer, "\n", &saveptr); line != NULL;
        line = strtok_r(NULL, "\n", &saveptr)) {
-    OpenSoundcardApplyRuntimeConfigLine(config, line);
+    if (!OpenSoundcardApplyRuntimeConfigLine(&parsed, line)) {
+      return false;
+    }
   }
+  /* Legacy configs omit the sample rate and use the profile default. */
+  if (!OpenSoundcardProtocolProfileAllowed(parsed.protocol_profile) ||
+      !OpenSoundcardChannelCountAllowed(parsed.channel_count) ||
+      !OpenSoundcardBufferFramesAllowed(parsed.buffer_frames) ||
+      (parsed.sample_rate != 0 &&
+       parsed.sample_rate != OpenSoundcardSampleRateForConfig(&parsed))) {
+    return false;
+  }
+  *config = parsed;
   return true;
 }
 
@@ -485,7 +498,6 @@ OpenSoundcardLoadRuntimeConfig(bool use_persisted) {
     return config;
   }
 
-  config = OpenSoundcardDefaultRuntimeConfig();
   if (!use_persisted) {
     return config;
   }
@@ -826,28 +838,32 @@ static void OpenSoundcardFlushOutputPcmBridge(void) {
   }
 }
 
-static void OpenSoundcardCommitPcmBridgeFrames(void) {
-  const size_t frame_bytes =
-      (size_t)OpenSoundcardActiveChannelCount() * sizeof(Float32);
+static void OpenSoundcardCommitPcmBridgeFrames(bool running) {
+  const size_t channels = OpenSoundcardActiveChannelCount();
+  const size_t frame_bytes = channels * sizeof(Float32);
   const size_t full_frames = g_device.pcm_bridge_pending_bytes / frame_bytes;
 
-  if (full_frames == 0) {
-    return;
+  /* Finish a split frame to keep alignment, even if it began while idle. */
+  const size_t skip = g_device.discard_partial_frame ? 1 : 0;
+  if (running && full_frames > skip) {
+    osc_engine_write_interleaved(g_device.engine,
+                                 g_device.pcm_bridge_samples + skip * channels,
+                                 (uint32_t)(full_frames - skip));
   }
 
   const size_t full_bytes = full_frames * frame_bytes;
-  osc_engine_write_interleaved(g_device.engine, g_device.pcm_bridge_samples,
-                               (uint32_t)full_frames);
-
   g_device.pcm_bridge_pending_bytes -= full_bytes;
-  if (g_device.pcm_bridge_pending_bytes > 0) {
+  g_device.discard_partial_frame =
+      g_device.pcm_bridge_pending_bytes > 0 &&
+      (!running || (full_frames == 0 && g_device.discard_partial_frame));
+  if (full_frames > 0 && g_device.pcm_bridge_pending_bytes > 0) {
     memmove((uint8_t *)g_device.pcm_bridge_samples,
             ((uint8_t *)g_device.pcm_bridge_samples) + full_bytes,
             g_device.pcm_bridge_pending_bytes);
   }
 }
 
-static void OpenSoundcardDrainPcmBridge(void) {
+static void OpenSoundcardDrainPcmBridge(bool discard) {
   if (g_device.engine == NULL) {
     return;
   }
@@ -861,12 +877,9 @@ static void OpenSoundcardDrainPcmBridge(void) {
 
   for (UInt32 reads = 0; reads < OPENSOUNDCARD_BRIDGE_DRAIN_READ_LIMIT;
        reads += 1) {
-    if (g_device.pcm_bridge_pending_bytes == OPENSOUNDCARD_BRIDGE_READ_BYTES) {
-      OpenSoundcardCommitPcmBridgeFrames();
-      if (g_device.pcm_bridge_pending_bytes ==
-          OPENSOUNDCARD_BRIDGE_READ_BYTES) {
-        break;
-      }
+    const bool running = !discard && OpenSoundcardDeviceRunning() != 0;
+    if (g_device.pcm_bridge_pending_bytes == 0) {
+      g_device.discard_partial_frame = false;
     }
 
     const size_t free_bytes =
@@ -877,7 +890,7 @@ static void OpenSoundcardDrainPcmBridge(void) {
 
     if (bytes_read > 0) {
       g_device.pcm_bridge_pending_bytes += (size_t)bytes_read;
-      OpenSoundcardCommitPcmBridgeFrames();
+      OpenSoundcardCommitPcmBridgeFrames(running);
       continue;
     }
 
@@ -1034,12 +1047,22 @@ static void *OpenSoundcardBridgeThread(void *context) {
     }
 
     const bool demo = atomic_load_explicit(&g_device.demo_tone_enabled,
-                                           memory_order_relaxed);
-    if (demo) {
+                                           memory_order_relaxed) &&
+                      OpenSoundcardDeviceRunning() != 0;
+    /* The producer finishes any in-flight write and drains the idle FIFO
+     * before publishing the first index of the new session. */
+    if (atomic_load(&g_device.input_discard_before) ==
+        OPENSOUNDCARD_INPUT_RESET_PENDING) {
+      OpenSoundcardDrainPcmBridge(true);
+      OscStatusSnapshot snapshot;
+      osc_engine_get_status(g_device.engine, &snapshot);
+      g_device.discard_partial_frame = g_device.pcm_bridge_pending_bytes > 0;
+      atomic_store(&g_device.input_discard_before, snapshot.write_index);
+    } else if (demo) {
       g_device.pcm_bridge_pending_bytes = 0;
       OpenSoundcardPumpDemoTone();
     } else {
-      OpenSoundcardDrainPcmBridge();
+      OpenSoundcardDrainPcmBridge(false);
     }
     OpenSoundcardDrainOutputEngine();
 
@@ -1096,6 +1119,7 @@ bool OpenSoundcardDeviceInitialize(void) {
 
   atomic_store_explicit(&g_device.running_client_count, 0,
                         memory_order_relaxed);
+  atomic_store(&g_device.input_discard_before, 0);
   atomic_store_explicit(&g_device.demo_tone_enabled, config.demo_tone_enabled,
                         memory_order_relaxed);
   atomic_store_explicit(&g_device.bridge_stop, false, memory_order_relaxed);
@@ -1293,8 +1317,10 @@ OSStatus OpenSoundcardDeviceGetPropertyDataSize(
     return kAudioHardwareNoError;
 
   case kAudioObjectPropertyOwnedObjects:
-    if (object_id == OPENSOUNDCARD_INPUT_STREAM_OBJECT_ID ||
-        object_id == OPENSOUNDCARD_OUTPUT_STREAM_OBJECT_ID) {
+    if (object_id == kAudioObjectPlugInObject) {
+      *out_data_size = sizeof(AudioObjectID);
+    } else if (object_id == OPENSOUNDCARD_INPUT_STREAM_OBJECT_ID ||
+               object_id == OPENSOUNDCARD_OUTPUT_STREAM_OBJECT_ID) {
       *out_data_size = 0;
     } else if (OpenSoundcardScopeExposesOutputStream(address->mScope)) {
       *out_data_size = sizeof(AudioObjectID) * 2;
@@ -1550,6 +1576,8 @@ OSStatus OpenSoundcardDeviceStartIO(AudioObjectID device_object_id,
   const UInt32 previous = atomic_fetch_add_explicit(
       &g_device.running_client_count, 1, memory_order_relaxed);
   if (previous == 0) {
+    atomic_store(&g_device.input_discard_before,
+                 OPENSOUNDCARD_INPUT_RESET_PENDING);
     g_device.clock_seed += 1;
     osc_engine_set_running(g_device.engine, true);
     osc_engine_set_running(g_device.output_engine, true);
@@ -1688,10 +1716,32 @@ OSStatus OpenSoundcardDeviceDoIOOperation(AudioObjectID device_object_id,
   const UInt32 channel_count = OpenSoundcardActiveChannelCount();
   const size_t sample_count = (size_t)io_buffer_frame_size * channel_count;
   Float32 *output = (Float32 *)io_main_buffer;
-  if (!g_device.initialized || g_device.engine == NULL ||
-      OpenSoundcardDeviceRunning() == 0) {
+  if (io_buffer_frame_size == 0 || !g_device.initialized ||
+      g_device.engine == NULL || OpenSoundcardDeviceRunning() == 0) {
     memset(output, 0, sample_count * sizeof(Float32));
     return kAudioHardwareNoError;
+  }
+
+  /* ReadInput is the sole consumer. Discard only the previous session's
+   * frames, in chunks that fit the caller's buffer. */
+  uint_fast64_t cutoff = atomic_load(&g_device.input_discard_before);
+  if (cutoff != 0) {
+    if (cutoff == OPENSOUNDCARD_INPUT_RESET_PENDING ||
+        !atomic_compare_exchange_strong(&g_device.input_discard_before,
+                                        &cutoff, 0)) {
+      memset(output, 0, sample_count * sizeof(Float32));
+      return kAudioHardwareNoError;
+    }
+    OscStatusSnapshot snapshot;
+    osc_engine_get_status(g_device.engine, &snapshot);
+    for (UInt64 index = snapshot.read_index; index < cutoff;) {
+      const UInt64 remaining = cutoff - index;
+      const UInt32 chunk = remaining < io_buffer_frame_size
+                               ? (UInt32)remaining
+                               : io_buffer_frame_size;
+      osc_engine_read_interleaved(g_device.engine, output, chunk);
+      index += chunk;
+    }
   }
 
   const uint32_t frames_read = osc_engine_read_interleaved(
