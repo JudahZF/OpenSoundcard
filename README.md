@@ -70,7 +70,9 @@ The receiver waits for all named ranges before mapping them. A missing RTP
 packet silences only that range after the 4 ms playout delay.
 
 Single-stream RX can infer a 1 ms stream at the configured rate from bare
-RTP. Split streams require announcements. Check **Streams each way** on
+RTP. Split streams require announcements. If a peer's SDP origin address is
+not the address that sends its SAP packets, a split set can drop for a moment
+while that peer's announcements arrive or expire one stream at a time. Check **Streams each way** on
 both endpoints, especially if their MTUs differ. PTP status is observational.
 CoreAudio uses the Mac clock.
 
