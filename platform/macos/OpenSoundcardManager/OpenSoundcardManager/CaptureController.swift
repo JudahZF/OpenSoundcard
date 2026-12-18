@@ -610,7 +610,8 @@ final class CaptureController: @unchecked Sendable {
       }
       setRunCapturing(runID)
       var worker = CaptureWorkerSnapshot()
-      var playout = [Float32](repeating: 0, count: Int(OSC_AES67_MAX_PACKET_FRAMES) * channelCount)
+      var playout = [Float32](
+        repeating: 0, count: Int(OSC_AES67_MAX_RX_PACKET_FRAMES) * channelCount)
       var packetsUntilCancellationCheck = 256
       var lastPublish = DispatchTime.now().uptimeNanoseconds
 
@@ -1417,7 +1418,9 @@ private final class Aes67TransmitController: @unchecked Sendable {
       var lastPublish = DispatchTime.now().uptimeNanoseconds
       var packetsUntilCancellationCheck = 0
       var pcm = [Float32](repeating: 0, count: channelCount * samplesPerPacket)
-      var outFrame = [UInt8](repeating: 0, count: mtu * Int(layout.streams))
+      // The MTU limits the IP packet. Allow an Ethernet header and a VLAN tag.
+      let maxFrameBytes = mtu + 18
+      var outFrame = [UInt8](repeating: 0, count: maxFrameBytes * Int(layout.streams))
 
       while true {
         if packetsUntilCancellationCheck == 0 {
@@ -1436,7 +1439,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
         let capacity = UInt(outFrame.count)
         let length = Int(
           osc_aes67_encode_block(controlHandle, pcm, sampleCount, &outFrame, capacity))
-        guard length > 0, length <= mtu else {
+        guard length > 0, length <= maxFrameBytes else {
           throw Aes67TransmitError.encodeFailed("Invalid stream layout or packet size")
         }
         try outFrame.withUnsafeBytes { bytes in

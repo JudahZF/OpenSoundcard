@@ -118,11 +118,7 @@ impl Session {
         out: &mut [MaybeUninit<f32>],
     ) -> (usize, OscAes67PlayoutStats) {
         // A single narrow flow can feed a multi-lane session.
-        let selected = self
-            .control
-            .selected_lanes()
-            .len()
-            .clamp(1, self.rx.streams);
+        let selected = self.control.selected_lane_count().clamp(1, self.rx.streams);
         (self.rx.pop(now, out, selected), self.rx.stats)
     }
 }

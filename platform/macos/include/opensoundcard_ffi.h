@@ -359,8 +359,8 @@ uint32_t osc_protocol_default_channel_count(uint32_t profile);
 uint32_t osc_abi_version(void);
 
 /**
- * Select L24 frames per packet for the given stream flags and frame budget.
- * Returns zero if neither 1 ms nor 125 us fits.
+ * Select L24 frames per packet for the given stream flags and interface MTU.
+ * The MTU limits the IP packet. Returns zero if neither 1 ms nor 125 us fits.
  */
 uint32_t osc_aes67_l24_samples_per_packet(uint16_t flags, uint32_t channel_count, uint32_t mtu);
 

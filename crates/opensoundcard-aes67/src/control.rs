@@ -102,13 +102,8 @@ impl StreamConfig {
     }
 
     pub fn fit_to_mtu(&mut self, mtu: usize) -> Result<(), ControlError> {
-        self.samples_per_packet = select_samples_per_packet(
-            mtu,
-            self.vlan_tci.is_some(),
-            self.encoding,
-            self.channel_count,
-            self.sample_rate,
-        )?;
+        self.samples_per_packet =
+            select_samples_per_packet(mtu, self.encoding, self.channel_count, self.sample_rate)?;
         Ok(())
     }
 }
@@ -727,6 +722,11 @@ impl Control {
             .unwrap_or_default()
     }
 
+    /// Playout asks once per block, so this must not clone the lanes.
+    pub fn selected_lane_count(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.rx_lanes.len())
+    }
+
     /// Ordered transmit lanes. Each lane has its own group and SSRC and the
     /// same initial sequence number and timestamp. A group can move when a
     /// peer claims it, so re-read this after discovery changes.
@@ -1229,9 +1229,9 @@ fn ip_packet_len(
     Ok(packet::IPV4_HEADER_LEN + packet::UDP_HEADER_LEN + rtp::FIXED_HEADER_LEN + pcm_len)
 }
 
+/// `mtu` limits the IP packet. Ethernet and VLAN headers do not count.
 pub fn select_samples_per_packet(
     mtu: usize,
-    _vlan_tagged: bool,
     encoding: Encoding,
     channel_count: u8,
     sample_rate: SampleRate,
@@ -1496,23 +1496,17 @@ mod tests {
     #[test]
     fn mtu_selection_uses_one_ms_when_it_fits_and_125_us_otherwise() {
         assert_eq!(
-            select_samples_per_packet(1500, false, Encoding::L24, 2, SampleRate::Hz48000).unwrap(),
+            select_samples_per_packet(1500, Encoding::L24, 2, SampleRate::Hz48000).unwrap(),
             48
         );
         assert_eq!(
-            select_samples_per_packet(1500, false, Encoding::L24, 8, SampleRate::Hz48000).unwrap(),
+            select_samples_per_packet(1500, Encoding::L24, 8, SampleRate::Hz48000).unwrap(),
             48
         );
         for channels in [16, 32, 64] {
             assert_eq!(
-                select_samples_per_packet(
-                    1500,
-                    false,
-                    Encoding::L24,
-                    channels,
-                    SampleRate::Hz48000
-                )
-                .unwrap(),
+                select_samples_per_packet(1500, Encoding::L24, channels, SampleRate::Hz48000)
+                    .unwrap(),
                 6
             );
         }
@@ -1527,7 +1521,7 @@ mod tests {
                 if vlan { 1498 } else { 1494 }
             );
             assert!(matches!(
-                select_samples_per_packet(1200, vlan, Encoding::L32, 64, SampleRate::Hz48000),
+                select_samples_per_packet(1200, Encoding::L32, 64, SampleRate::Hz48000),
                 Err(ControlError::MtuTooSmall { required: 1576, .. })
             ));
         }
@@ -1747,7 +1741,7 @@ mod tests {
     #[test]
     fn mtu_selection_scales_frames_with_sample_rate() {
         let at_96k = |channels| {
-            select_samples_per_packet(1500, false, Encoding::L24, channels, SampleRate::Hz96000)
+            select_samples_per_packet(1500, Encoding::L24, channels, SampleRate::Hz96000)
         };
         assert_eq!(at_96k(2).unwrap(), 96);
         assert_eq!(at_96k(8).unwrap(), 12);
@@ -1755,7 +1749,7 @@ mod tests {
         assert!(matches!(at_96k(64), Err(ControlError::MtuTooSmall { .. })));
         for rate in [SampleRate::Hz48000, SampleRate::Hz96000] {
             assert!(matches!(
-                select_samples_per_packet(1500, false, Encoding::L24, 128, rate),
+                select_samples_per_packet(1500, Encoding::L24, 128, rate),
                 Err(ControlError::MtuTooSmall { .. })
             ));
         }

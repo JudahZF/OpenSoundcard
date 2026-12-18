@@ -814,7 +814,8 @@ final class StatusModel: ObservableObject {
     } else {
       switch probe.state {
       case .idle:
-        next.state = next.responseCount > 0 ? .responding : .disabled
+        // Console frames seen without a probe are not a response to one.
+        next.state = .disabled
       case .starting, .transmitting:
         next.state = .probing
         next.probeEndsAt = probe.endsAt

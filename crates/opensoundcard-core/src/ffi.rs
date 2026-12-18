@@ -764,8 +764,8 @@ pub extern "C" fn osc_abi_version() -> u32 {
     OSC_ABI_VERSION
 }
 
-/// Select L24 frames per packet for the given stream flags and frame budget.
-/// Returns zero if neither 1 ms nor 125 us fits.
+/// Select L24 frames per packet for the given stream flags and interface MTU.
+/// The MTU limits the IP packet. Returns zero if neither 1 ms nor 125 us fits.
 #[no_mangle]
 pub extern "C" fn osc_aes67_l24_samples_per_packet(
     flags: u16,
@@ -777,7 +777,6 @@ pub extern "C" fn osc_aes67_l24_samples_per_packet(
     }
     aes67_control::select_samples_per_packet(
         mtu as usize,
-        flags & OSC_AES67_STREAM_FLAG_VLAN_TAGGED != 0,
         Encoding::L24,
         channel_count as u8,
         aes67_sample_rate(flags),
