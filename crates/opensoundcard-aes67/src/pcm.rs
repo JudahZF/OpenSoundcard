@@ -47,6 +47,9 @@ impl Encoding {
     }
 }
 
+/// Full scale of the 24-bit samples that `quanta_aes67::pcm` decodes.
+const L24_SCALE: f32 = 8_388_608.0;
+
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum PcmError {
     #[error("invalid channel count {0}")]
@@ -114,12 +117,9 @@ pub fn encode_interleaved(
             Encoding::L16 => {
                 chunk.copy_from_slice(&(float_to_pcm(*sample, encoding) as i16).to_be_bytes())
             }
-            Encoding::L24 => {
-                let value = float_to_pcm(*sample, encoding);
-                chunk[0] = (value >> 16) as u8;
-                chunk[1] = (value >> 8) as u8;
-                chunk[2] = value as u8;
-            }
+            Encoding::L24 => chunk.copy_from_slice(&quanta_aes67::pcm::encode_l24(float_to_pcm(
+                *sample, encoding,
+            ))),
             Encoding::L32 => chunk.copy_from_slice(&float_to_pcm(*sample, encoding).to_be_bytes()),
         }
     }
@@ -155,8 +155,9 @@ pub fn decode_interleaved(
         .zip(output.iter_mut().take(sample_count))
     {
         *sample = match encoding {
-            Encoding::L16 => i16::from_be_bytes([chunk[0], chunk[1]]) as f32 / encoding.scale(),
-            Encoding::L24 => sign_extend24(chunk) as f32 / encoding.scale(),
+            // Upstream widens L16 to the 24-bit range exactly (value << 8).
+            Encoding::L16 => quanta_aes67::pcm::Encoding::L16.decode(chunk) as f32 / L24_SCALE,
+            Encoding::L24 => quanta_aes67::pcm::Encoding::L24.decode(chunk) as f32 / L24_SCALE,
             Encoding::L32 => {
                 i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32
                     / encoding.scale()
@@ -182,12 +183,25 @@ fn float_to_pcm(sample: f32, encoding: Encoding) -> i32 {
     (sample * encoding.scale()).round().clamp(min, max) as i32
 }
 
-fn sign_extend24(chunk: &[u8]) -> i32 {
-    let value = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
-    if value & 0x0080_0000 != 0 {
-        (value | 0xff00_0000) as i32
-    } else {
-        value as i32
+impl From<quanta_aes67::pcm::Encoding> for Encoding {
+    fn from(encoding: quanta_aes67::pcm::Encoding) -> Self {
+        match encoding {
+            quanta_aes67::pcm::Encoding::L16 => Self::L16,
+            quanta_aes67::pcm::Encoding::L24 => Self::L24,
+        }
+    }
+}
+
+impl TryFrom<Encoding> for quanta_aes67::pcm::Encoding {
+    /// L32 has no upstream codec; it stays local to OpenSoundcard.
+    type Error = Encoding;
+
+    fn try_from(encoding: Encoding) -> Result<Self, Encoding> {
+        match encoding {
+            Encoding::L16 => Ok(Self::L16),
+            Encoding::L24 => Ok(Self::L24),
+            Encoding::L32 => Err(encoding),
+        }
     }
 }
 

@@ -1,73 +1,77 @@
 # OpenSoundcard
 
-OpenSoundcard is an umbrella project for open virtual sound-card drivers and bridges across macOS, Linux, and Windows.
+OpenSoundcard connects network audio to a virtual macOS CoreAudio device. The
+manager runs the network protocols. The HAL plug-in supplies interleaved
+32-bit float audio to applications. Select one profile at a time.
 
-The first target was **GigaACE**, using JudahZF/GigaAceSoundcard as the protocol/bridge implementation.
-OpenSoundcard now also carries an **AES67** profile for 48 kHz multicast RTP audio.
+| Profile | Sample rate | CoreAudio channels | State |
+| --- | --- | --- | --- |
+| gigaACE / GX SLink | 96 kHz | 2, 8, 16, 32 or 64 inputs | **Work in progress**, receive only |
+| AES67 | 48 kHz | 2, 8, 16, 32 or 64 each way | Multicast RX and TX, host clock |
+| Tunnel v0 | 96 kHz | 2, 8, 16, 32 or 64 each way | RX and TX, requires adoption and routing |
+| ACE Classic | 48 kHz | 64 each way | Experimental, TX follows an observed frame |
 
-## Repository layout
+## Get started
 
-```text
-vendor/gigace/        GigaACE implementation fork, tracked as a git submodule
-docs/driver-options.md  Initial cross-platform driver architecture notes
+Use Rust 1.95 or later. Cargo fetches pinned public protocol libraries. A
+normal clone is sufficient.
+
+```sh
+git clone https://github.com/JudahZF/OpenSoundcard.git
+cd OpenSoundcard
+cargo test --locked --workspace --all-targets
 ```
 
-## Clone with submodules
+See the [macOS guide](platform/macos/README.md) to build, install and check
+the device. The Rust tests also run on Linux. This repository ships a macOS
+endpoint. For the separate Linux Tunnel sound card, see
+[Tunnel for PipeWire](https://github.com/JudahZF/tunnel#linux-sound-card).
 
-```bash
-git clone --recurse-submodules https://codeberg.org/JudahZF/OpenSoundcard.git
+## gigaACE
+
+The receiver uses [ah-gigaace](https://github.com/JudahZF/ah-gigaace) to
+decode the first selected PCM slots on a dedicated 1 Gbit/s link. Console
+clock following and audio transmission are unfinished. Stagebox probes are
+separate, optional experiments. See the [capture guide](docs/gigace-slink-analysis.md)
+for frame checks, test vectors and dependency licences.
+
+```sh
+cargo run --locked -p opensoundcard-gigace --bin gigaace-analyze -- path/to/capture.pcapng
 ```
 
-If already cloned:
+## AES67
 
-```bash
-git submodule update --init --recursive
-```
+The manager uses [quanta-aes67](https://github.com/JudahZF/quanta-aes67)
+for RTP headers, L16/L24 receive and L24 transmit. The OpenSoundcard codec
+also supports L32. The manager advertises `OpenSoundcard AES67 TX` on
+`239.69.0.2:5004` with payload type 97. It sends 48 frames per packet
+(1 ms) or 6 frames (125 µs) when needed to fit the interface MTU.
 
-## GigaACE submodule
+RX prefers SAP/SDP or mDNS with RTSP DESCRIBE. Without an announcement it
+tries to infer a 1 ms stream from multicast RTP. This guess can be ambiguous,
+so advertise the stream for reliable channel mapping. A TX group that
+conflicts with the selected stream moves to a free group in `239.69.0.x`.
+PTP status is observational. The CoreAudio clock runs independently.
 
-```bash
-git submodule add https://github.com/JudahZF/GigaAceSoundcard.git vendor/gigace
-```
+The control-plane design was informed by the BSD-2-licensed `config_tool`
+crates in `malarisch/AES67` at `5bdc9df`.
 
-Current submodule commit at setup time:
+## Tunnel
 
-```text
-60cc14ef76692d7e49917069014280967d065015 vendor/gigace
-```
+The manager runs a [Tunnel device](https://github.com/JudahZF/tunnel) on
+the selected IPv4 interface. Start capture and use the device ID shown in
+the manager to adopt it into a 96 kHz system. Route network sources to
+**OpenSoundcard Capture** and route **OpenSoundcard Playback** to network
+sinks. Device identity, membership and endpoint IDs persist under
+`~/Library/Application Support/OpenSoundcard/Tunnel`.
 
-## Early direction
+Use UDP ports 5140 for media, 5141 for control and 5142 for product data.
+**Set matching PTP ports on peers** with
+`--ptp-event-port 15319 --ptp-general-port 15320`. These are the high
+ports used by Tunnel's sound-card tests. macOS restricts binding 319 and
+320 on a specific interface for an unprivileged app.
 
-The practical approach is a shared Rust core where possible, with platform-specific audio endpoint layers:
-
-- protocol decode, packet capture abstraction, ring buffers, and shared audio engine in Rust/C ABI
-- Windows endpoint initially based on the existing C++/SysVAD path or ASIO bridge, then Rust where safe
-- Linux user-space first through PipeWire/JACK/ALSA plugins before considering kernel ALSA
-- macOS virtual device via CoreAudio Audio Server Plug-in or AudioDriverKit, likely thin native shell around shared core
-
-See `docs/driver-options.md` for details.
-
-## GigaACE/GX SLink diagnostics
-
-SLink is a multi-mode Allen & Heath port; OpenSoundcard's current live path targets the `0x04ee` GX/SLink shape used by GX4816-style gigaACE/GX traffic. See `docs/gigace-slink-analysis.md` for terminology, notes from the external `slink-recorder` capture experiment, and the capture analyzer command:
-
-```bash
-cargo run -p opensoundcard-gigace --bin gigaace-analyze -- path/to/capture.pcapng
-```
-
-## AES67 support
-
-The AES67 profile (`OscProtocolProfile::Aes67 = 2`) runs at 48 kHz and exposes the selected CoreAudio channel count for both input and output. It supports L16, L24, and L32 RTP payloads, with L24 as the default transmit encoding.
-
-Default transmit settings are:
-
-- multicast RTP `239.69.0.2:5004`
-- dynamic payload type `97`
-- 48 samples per channel per packet
-- session name `OpenSoundcard AES67 TX`
-
-RX auto-match prefers announced streams discovered through SAP/SDP or mDNS plus RTSP `DESCRIBE`. If no announced stream is available, it falls back to the first valid observed IPv4 multicast RTP stream with a 48 kHz-compatible AES67 payload shape and no more than 64 channels. If the default TX multicast group conflicts with the selected RX stream, OpenSoundcard increments the last octet within `239.69.0.x` until it finds a free group.
-
-PTP support in this change is host-clock aware rather than hardware-disciplined: OpenSoundcard tracks PTPv2 domain, grandmaster identity, announce/sync counters, and RTP timestamp health, but it does not discipline CoreAudio's hardware clock.
-
-The Rust AES67 control-plane shape is informed by the BSD-2-licensed `config_tool` crates in `malarisch/AES67` branch `test` at commit `5bdc9df` (SDP, SAP, RTSP, mDNS concepts). The AES67 RTP/Ethernet/PCM wire implementation here is reimplemented in Rust for OpenSoundcard and does not copy GPL/LGPL FPGA or firmware implementation code.
+Tunnel handles network timing. CoreAudio uses the Mac clock. The bridge
+uses bounded queues and has no drift correction. Long sessions may drop
+frames or insert silence. The automated test routes stereo audio through
+two simulated Tunnel devices. Live hardware timing remains unverified.

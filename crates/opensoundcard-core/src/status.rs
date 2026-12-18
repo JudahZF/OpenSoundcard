@@ -10,7 +10,7 @@ pub enum OscStreamState {
     Error = 4,
 }
 
-/// A&H protocol profile selected for packet decode/encode.
+/// Network protocol profile selected for packet decode/encode.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OscProtocolProfile {
@@ -18,6 +18,7 @@ pub enum OscProtocolProfile {
     GigaAce = 0,
     AceClassic = 1,
     Aes67 = 2,
+    Tunnel = 3,
 }
 
 /// Point-in-time stream status for FFI consumers.
@@ -90,6 +91,7 @@ mod tests {
         assert_eq!(OscProtocolProfile::GigaAce as u32, 0);
         assert_eq!(OscProtocolProfile::AceClassic as u32, 1);
         assert_eq!(OscProtocolProfile::Aes67 as u32, 2);
+        assert_eq!(OscProtocolProfile::Tunnel as u32, 3);
     }
 
     #[test]

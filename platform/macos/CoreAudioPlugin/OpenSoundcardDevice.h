@@ -8,7 +8,7 @@
 #define OPENSOUNDCARD_INPUT_STREAM_OBJECT_ID ((AudioObjectID)3)
 #define OPENSOUNDCARD_OUTPUT_STREAM_OBJECT_ID ((AudioObjectID)4)
 
-#define OPENSOUNDCARD_DEVICE_NAME "OpenSoundcard A&H"
+#define OPENSOUNDCARD_DEVICE_NAME "OpenSoundcard"
 #define OPENSOUNDCARD_MANUFACTURER_NAME "OpenSoundcard"
 #define OPENSOUNDCARD_DEVICE_UID "org.opensoundcard.ah.device"
 #define OPENSOUNDCARD_MODEL_UID "org.opensoundcard.ah"
@@ -17,12 +17,22 @@
 #define OPENSOUNDCARD_PROTOCOL_GIGAACE ((UInt32)0)
 #define OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC ((UInt32)1)
 #define OPENSOUNDCARD_PROTOCOL_AES67 ((UInt32)2)
+#define OPENSOUNDCARD_PROTOCOL_TUNNEL ((UInt32)3)
 #define OPENSOUNDCARD_GIGAACE_SAMPLE_RATE ((Float64)96000.0)
 #define OPENSOUNDCARD_ACE_SAMPLE_RATE ((Float64)48000.0)
 #define OPENSOUNDCARD_AES67_SAMPLE_RATE ((Float64)48000.0)
+#define OPENSOUNDCARD_TUNNEL_SAMPLE_RATE ((Float64)96000.0)
 #define OPENSOUNDCARD_DEFAULT_BUFFER_FRAMES ((UInt32)256)
 #define OPENSOUNDCARD_ZERO_TIMESTAMP_PERIOD ((UInt32)16384)
-#define OPENSOUNDCARD_BRIDGE_DIRECTORY_PREFIX "/tmp/opensoundcard-"
+#define OPENSOUNDCARD_BUNDLE_ID "org.opensoundcard.coreaudio.driver"
+/* Shared bridge directory. The manager (bridge owner) creates it 0700 with an
+ * inheritable ACL for itself and _coreaudiod. The driver never creates it and
+ * only trusts it when owned by the UID that install-plugin.sh provisioned. */
+#define OPENSOUNDCARD_BRIDGE_DIRECTORY_PATH "/tmp/opensoundcard"
+#define OPENSOUNDCARD_BRIDGE_OWNER_UID_KEY "OpenSoundcardBridgeUID"
+/* Driver-private copy of the last valid config, kept in the _coreaudiod cache
+ * directory so settings survive reboots that clear /tmp. */
+#define OPENSOUNDCARD_PERSISTED_CONFIG_NAME "org.opensoundcard.manager_control"
 #define OPENSOUNDCARD_BRIDGE_CONTROL_NAME "manager_control"
 #define OPENSOUNDCARD_BRIDGE_STATUS_NAME "manager_status"
 #define OPENSOUNDCARD_BRIDGE_PCM_NAME "pcm_bridge"

@@ -18,8 +18,8 @@ jobs:
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-targets
 
   macos:
     name: Rust, C, and Swift (macOS)
@@ -32,8 +32,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: brew install cbindgen shellcheck shfmt
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-targets
       - run: xcrun swift-format lint --strict platform/macos/OpenSoundcardManager/OpenSoundcardManager/*.swift
       - run: shellcheck platform/macos/scripts/*.sh
       - run: shfmt -d platform/macos/scripts/*.sh

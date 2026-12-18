@@ -1,13 +1,15 @@
 use std::{cmp::Ordering, collections::BTreeMap, error::Error, fmt, fs, io, path::Path, str};
 
-pub const GIGAACE_SLINK_ETHERTYPE: u16 = 0x04ee;
+pub use crate::decoder::GIGAACE_ETHERTYPE as GIGAACE_SLINK_ETHERTYPE;
+use crate::decoder::{decode_wire, DecodeError, AUDIO_SLOTS, FRAME_SIZE, FRAME_SIZE_WITH_FCS};
+
 pub const GIGAACE_CARD_ETHERTYPE: u16 = 0x00e1;
 pub const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 pub const RECORDER_AUDIO_BASE_OFFSET_CANDIDATE: usize = 22;
 pub const CANONICAL_AUDIO_BASE_OFFSET: usize = 24;
 pub const BYTES_PER_SAMPLE: usize = 3;
 pub const DEFAULT_PROBE_CHANNELS: usize = 64;
-pub const MIN_LIVE_AUDIO_FRAME_SIZE: usize = CANONICAL_AUDIO_BASE_OFFSET + BYTES_PER_SAMPLE;
+pub const MIN_LIVE_AUDIO_FRAME_SIZE: usize = FRAME_SIZE;
 
 const COUNTER_OFFSET: usize = 19;
 const ETHERNET_HEADER_BYTES: usize = 14;
@@ -25,6 +27,10 @@ const PCAPNG_EPB: u32 = 6;
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodeProbeReport {
     pub frame_count: u64,
+    pub audio_frame_count: u64,
+    pub audio_peak: f32,
+    pub short_gigaace_frame_count: u64,
+    pub invalid_gigaace_frame_count: u64,
     pub ethertype_counts: Vec<EtherTypeCount>,
     pub mac_pairs: Vec<MacPairCount>,
     pub frame_lengths: Vec<FrameLengthCount>,
@@ -213,8 +219,12 @@ where
     I: IntoIterator<Item = F>,
     F: AsRef<[u8]>,
 {
-    let max_channels = max_channels.max(1);
+    let max_channels = max_channels.clamp(1, AUDIO_SLOTS);
     let mut frame_count = 0;
+    let mut audio_frame_count = 0;
+    let mut audio_peak = 0.0_f32;
+    let mut short_gigaace_frame_count = 0;
+    let mut invalid_gigaace_frame_count = 0;
     let mut ethertype_counts = BTreeMap::<u16, u64>::new();
     let mut mac_pairs = BTreeMap::<([u8; 6], [u8; 6]), u64>::new();
     let mut frame_lengths = BTreeMap::<usize, u64>::new();
@@ -233,9 +243,19 @@ where
             *ethertype_counts.entry(ethertype).or_default() += 1;
             *mac_pairs.entry((dst_mac, src_mac)).or_default() += 1;
 
-            if live_audio_reject_reason(frame).is_none() {
-                for candidate in &mut candidates {
-                    candidate.observe_frame(frame);
+            if dst_mac == BROADCAST_MAC && ethertype == GIGAACE_SLINK_ETHERTYPE {
+                match decode_wire(frame) {
+                    Ok(decoded) => {
+                        audio_frame_count += 1;
+                        for sample in &decoded.audio[..max_channels] {
+                            audio_peak = audio_peak.max(sample.to_f32().abs());
+                        }
+                        for candidate in &mut candidates {
+                            candidate.observe_frame(frame);
+                        }
+                    }
+                    Err(DecodeError::FrameTooShort { .. }) => short_gigaace_frame_count += 1,
+                    Err(_) => invalid_gigaace_frame_count += 1,
                 }
             }
         }
@@ -243,6 +263,7 @@ where
 
     let mut candidates: Vec<_> = candidates
         .into_iter()
+        .filter(|candidate| candidate.frame_count > 0)
         .map(CandidateAccumulator::finish)
         .collect();
     candidates.sort_by(compare_candidate_scores);
@@ -285,6 +306,10 @@ where
 
     DecodeProbeReport {
         frame_count,
+        audio_frame_count,
+        audio_peak,
+        short_gigaace_frame_count,
+        invalid_gigaace_frame_count,
         ethertype_counts,
         mac_pairs,
         frame_lengths,
@@ -792,6 +817,11 @@ fn parse_hex_dump(data: &[u8]) -> Option<Vec<Vec<u8>>> {
         }
 
         if let Some(bytes) = parse_raw_hex_line(trimmed) {
+            // ah-gigaace publishes SQ-5 and Avantis captures as one complete frame per line.
+            if current.is_empty() && matches!(bytes.len(), FRAME_SIZE | FRAME_SIZE_WITH_FCS) {
+                frames.push(bytes);
+                continue;
+            }
             current.extend(bytes);
             continue;
         }
@@ -892,7 +922,7 @@ mod tests {
             WireEncoding::BigEndian,
         );
 
-        let decoded = decode_frame(&frame, 64).expect("synthetic frame should decode");
+        let decoded = decode_frame(&frame, 3).expect("synthetic frame should decode");
 
         assert_eq!(decoded.ethertype, 0x04ee);
         assert_eq!(decoded.channel_count, 3);
@@ -996,6 +1026,35 @@ mod tests {
     }
 
     #[test]
+    fn analyzer_separates_short_and_invalid_frames_and_excludes_the_tail() {
+        let mut frame = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
+        frame[CANONICAL_AUDIO_BASE_OFFSET + AUDIO_SLOTS * BYTES_PER_SAMPLE..].fill(0xff);
+        let mut invalid = frame.clone();
+        invalid[19] = 32;
+        let report = analyze_ethernet_frames([&frame[..64], &invalid, &frame], usize::MAX);
+
+        assert_eq!(report.frame_count, 3);
+        assert_eq!(report.audio_frame_count, 1);
+        assert_eq!(report.audio_peak, 0.0);
+        assert_eq!(report.short_gigaace_frame_count, 1);
+        assert_eq!(report.invalid_gigaace_frame_count, 1);
+        let canonical = score_for(
+            &report,
+            CANONICAL_AUDIO_BASE_OFFSET,
+            SampleDecodeMode::BigEndianRaw,
+        );
+        assert_eq!(canonical.sample_count, AUDIO_SLOTS as u64);
+        assert_eq!(canonical.peak, 0.0);
+    }
+
+    #[test]
+    fn parser_preserves_one_frame_per_line_in_upstream_hex_vectors() {
+        let line = "00".repeat(FRAME_SIZE);
+        let parsed = parse_capture_frames(format!("{line}\n{line}\n").as_bytes()).unwrap();
+        assert_eq!(parsed, vec![vec![0; FRAME_SIZE]; 2]);
+    }
+
+    #[test]
     fn parser_reads_classic_pcap_ethernet_packets() {
         let frame = synthetic_frame(0x04ee, 0, &[0], WireEncoding::BigEndian);
         let capture = synthetic_pcap(&frame);
@@ -1046,7 +1105,7 @@ mod tests {
         samples: &[i32],
         encoding: WireEncoding,
     ) -> Vec<u8> {
-        let mut frame = vec![0; CANONICAL_AUDIO_BASE_OFFSET + samples.len() * BYTES_PER_SAMPLE];
+        let mut frame = vec![0; FRAME_SIZE];
         frame[..6].copy_from_slice(&BROADCAST_MAC);
         frame[6..12].copy_from_slice(&SRC_MAC);
         frame[12..14].copy_from_slice(&ethertype.to_be_bytes());

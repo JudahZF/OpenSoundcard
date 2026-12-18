@@ -6,3 +6,4 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-gigaace = { git = "https://github.com/JudahZF/ah-gigaace", rev = "e63d069cc2d66844aa0da25944475756803989d0" }

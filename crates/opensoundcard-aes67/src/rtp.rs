@@ -48,66 +48,42 @@ pub enum RtpError {
     OutputTooSmall,
 }
 
+/// Parses an RTP datagram. The fixed header, CSRC, extension and padding
+/// rules come from `quanta_aes67::rtp` (RFC 3550 section 5.1); this
+/// function keeps the OpenSoundcard error variants and header metadata.
 pub fn parse(packet: &[u8]) -> Result<RtpPacket<'_>, RtpError> {
-    if packet.len() < FIXED_HEADER_LEN {
-        return Err(RtpError::TooShort(packet.len()));
-    }
-
-    let version = packet[0] >> 6;
-    if version != RTP_VERSION {
-        return Err(RtpError::UnsupportedVersion(version));
-    }
-
-    let padding = packet[0] & 0x20 != 0;
-    let extension = packet[0] & 0x10 != 0;
-    let csrc_count = packet[0] & 0x0f;
-    let marker = packet[1] & 0x80 != 0;
-    let payload_type = packet[1] & 0x7f;
-    let sequence_number = u16::from_be_bytes([packet[2], packet[3]]);
-    let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
-    let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
-
-    let mut header_len = FIXED_HEADER_LEN + csrc_count as usize * 4;
-    if header_len > packet.len() {
-        return Err(RtpError::CsrcOverflow);
-    }
-
-    if extension {
-        if header_len + 4 > packet.len() {
-            return Err(RtpError::ExtensionOverflow);
+    let (header, payload) = quanta_aes67::rtp::RtpHeader::parse(packet).map_err(|error| {
+        use quanta_aes67::rtp::RtpError as Upstream;
+        match error {
+            Upstream::Truncated if packet.len() < FIXED_HEADER_LEN => {
+                RtpError::TooShort(packet.len())
+            }
+            Upstream::Truncated
+                if FIXED_HEADER_LEN + usize::from(packet[0] & 0x0f) * 4 > packet.len() =>
+            {
+                RtpError::CsrcOverflow
+            }
+            Upstream::Truncated => RtpError::ExtensionOverflow,
+            Upstream::Version(version) => RtpError::UnsupportedVersion(version),
+            Upstream::Padding => RtpError::PaddingOverflow,
         }
-        let extension_words =
-            u16::from_be_bytes([packet[header_len + 2], packet[header_len + 3]]) as usize;
-        header_len = header_len
-            .checked_add(4 + extension_words * 4)
-            .ok_or(RtpError::ExtensionOverflow)?;
-        if header_len > packet.len() {
-            return Err(RtpError::ExtensionOverflow);
-        }
-    }
-
-    let mut payload_end = packet.len();
-    if padding {
-        let padding_len = *packet.last().ok_or(RtpError::PaddingOverflow)? as usize;
-        if padding_len == 0 || padding_len > payload_end.saturating_sub(header_len) {
-            return Err(RtpError::PaddingOverflow);
-        }
-        payload_end -= padding_len;
-    }
+    })?;
+    // The payload is a subslice of `packet`, so its offset is the header length.
+    let header_len = payload.as_ptr() as usize - packet.as_ptr() as usize;
 
     Ok(RtpPacket {
         header: RtpHeader {
-            marker,
-            payload_type,
-            sequence_number,
-            timestamp,
-            ssrc,
-            csrc_count,
-            extension,
-            padding,
+            marker: header.marker,
+            payload_type: header.payload_type,
+            sequence_number: header.sequence,
+            timestamp: header.timestamp,
+            ssrc: header.ssrc,
+            csrc_count: packet[0] & 0x0f,
+            extension: packet[0] & 0x10 != 0,
+            padding: packet[0] & 0x20 != 0,
             header_len,
         },
-        payload: &packet[header_len..payload_end],
+        payload,
     })
 }
 
@@ -123,14 +99,17 @@ pub fn build(config: RtpBuildConfig, payload: &[u8], output: &mut [u8]) -> Resul
 }
 
 pub fn build_header(config: RtpBuildConfig, output: &mut [u8]) -> Result<(), RtpError> {
-    if output.len() < FIXED_HEADER_LEN {
-        return Err(RtpError::OutputTooSmall);
+    let output = output
+        .first_chunk_mut::<FIXED_HEADER_LEN>()
+        .ok_or(RtpError::OutputTooSmall)?;
+    quanta_aes67::rtp::RtpHeader {
+        marker: config.marker,
+        payload_type: config.payload_type,
+        sequence: config.sequence_number,
+        timestamp: config.timestamp,
+        ssrc: config.ssrc,
     }
-    output[0] = RTP_VERSION << 6;
-    output[1] = (if config.marker { 0x80 } else { 0 }) | (config.payload_type & 0x7f);
-    output[2..4].copy_from_slice(&config.sequence_number.to_be_bytes());
-    output[4..8].copy_from_slice(&config.timestamp.to_be_bytes());
-    output[8..12].copy_from_slice(&config.ssrc.to_be_bytes());
+    .write(output);
     Ok(())
 }
 
@@ -331,6 +310,44 @@ mod tests {
         assert!(packet.header.extension);
         assert_eq!(packet.header.header_len, 24);
         assert_eq!(packet.payload, [5, 4]);
+    }
+
+    /// Core maps these variants to FFI results, so the upstream parser's
+    /// errors must keep landing on the same ones.
+    #[test]
+    fn keeps_error_variants() {
+        let fixed = [0x80, 97, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3];
+        assert_eq!(parse(&fixed[..11]), Err(RtpError::TooShort(11)));
+        let mut version = fixed;
+        version[0] = 0x40;
+        assert_eq!(parse(&version), Err(RtpError::UnsupportedVersion(1)));
+        let mut csrc = fixed;
+        csrc[0] |= 0x01;
+        assert_eq!(parse(&csrc), Err(RtpError::CsrcOverflow));
+        let mut extension = fixed.to_vec();
+        extension[0] |= 0x10;
+        extension.extend_from_slice(&[0xbe, 0xde, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(parse(&extension), Err(RtpError::ExtensionOverflow));
+        let mut padding = fixed.to_vec();
+        padding[0] |= 0x20;
+        padding.extend_from_slice(&[1, 3]);
+        assert_eq!(parse(&padding), Err(RtpError::PaddingOverflow));
+        padding[13] = 2;
+        assert_eq!(parse(&padding).unwrap().payload, []);
+        let mut output = [0; 11];
+        assert_eq!(
+            build_header(
+                RtpBuildConfig {
+                    marker: false,
+                    payload_type: 97,
+                    sequence_number: 0,
+                    timestamp: 0,
+                    ssrc: 0,
+                },
+                &mut output,
+            ),
+            Err(RtpError::OutputTooSmall)
+        );
     }
 
     #[test]

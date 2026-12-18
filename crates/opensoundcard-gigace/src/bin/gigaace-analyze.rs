@@ -87,6 +87,18 @@ fn print_usage() {
 fn print_report(input: &Path, report: &DecodeProbeReport) {
     println!("input: {}", input.display());
     println!("frame_count: {}", report.frame_count);
+    println!("audio_frames: {}", report.audio_frame_count);
+    if report.audio_frame_count > 0 {
+        println!(
+            "live_pcm: offset=24 decode=be-raw peak={:.6}",
+            report.audio_peak
+        );
+    }
+    println!("short_gigaace_frames: {}", report.short_gigaace_frame_count);
+    println!(
+        "invalid_gigaace_frames: {}",
+        report.invalid_gigaace_frame_count
+    );
 
     println!("ethertypes:");
     for count in &report.ethertype_counts {
@@ -109,6 +121,7 @@ fn print_report(input: &Path, report: &DecodeProbeReport) {
     }
 
     if let Some(best) = report.candidates.first() {
+        println!("experimental rankings (do not affect live decoding)");
         println!(
             "best_candidate: offset={} decode={} score={:.3} rms={:.6} peak={:.6} dc={:.6} zero_ratio={:.3} clipping_ratio={:.3} continuity={:.3}",
             best.audio_base_offset,

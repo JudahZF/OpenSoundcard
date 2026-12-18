@@ -455,6 +455,10 @@ impl Control {
             return Ok(None);
         }
 
+        // A promiscuous capture includes the manager's own transmitter.
+        if udp.src_ip == self.config.interface_ip {
+            return Err(ControlError::StreamMismatch);
+        }
         let rtp = rtp::parse(udp.payload)?;
         let mut state = self.state.lock().map_err(|_| ControlError::Unsupported)?;
         let selected = state.selected_stream();
@@ -477,6 +481,7 @@ impl Control {
         if state.observed_fallback.is_none() {
             if let Some(stream) = observed_stream_from_rtp(&udp, &rtp) {
                 state.observed_fallback = Some(stream);
+                state.resolve_tx_conflict();
             }
         }
         let fallback = state.observed_fallback.clone();
@@ -546,8 +551,25 @@ impl Control {
             let _ = socket.set_multicast_ttl_v4(32);
             let _ = socket.set_multicast_loop_v4(false);
             let sender = SapSender::to_default_group(socket, local_ip);
+            // Ask IGMP-snooping switches to forward the selected RTP group
+            // on this NIC. Audio still comes from the packet capture.
+            let membership = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
+            let mut joined = None;
             let mut last_announce = Instant::now() - ANNOUNCE_INTERVAL;
             while !stop.load(Ordering::Relaxed) {
+                if let Some(socket) = &membership {
+                    let group = state
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.selected_stream())
+                        .map(|s| s.stream.dst_addr);
+                    if joined != group {
+                        if let Some(previous) = joined.take() {
+                            let _ = socket.leave_multicast_v4(&previous, &local_ip);
+                        }
+                        joined = group.filter(|ip| socket.join_multicast_v4(ip, &local_ip).is_ok());
+                    }
+                }
                 if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
                     if let Ok(state) = state.lock() {
                         let _ = sender.announce(&state.local_sdp);
@@ -1037,6 +1059,22 @@ mod tests {
             "OpenSoundcard%20AES67%20TX"
         );
         assert_eq!(rtsp_path_escape("name_1-2.3~"), "name_1-2.3~");
+    }
+
+    #[test]
+    fn fallback_ignores_own_tx_and_moves_tx_away_from_a_peer() {
+        let control = Control::new(config());
+        let mut tx = config().tx_stream;
+        let mut packet = [0; 1500];
+        let mut observe = |tx: &StreamConfig| {
+            let (len, _) = encode_packet(tx, &[0.0; 96], 48, &mut packet).unwrap();
+            control.observe_packet(&packet[..len])
+        };
+        assert!(matches!(observe(&tx), Err(ControlError::StreamMismatch)));
+        assert!(control.selected_stream().is_none());
+        tx.src_ip = Ipv4Addr::new(192, 168, 1, 20);
+        assert_eq!(observe(&tx).unwrap().unwrap().source_ip, tx.src_ip);
+        assert_ne!(control.snapshot().tx_stream.dst_ip, tx.dst_ip);
     }
 
     #[test]

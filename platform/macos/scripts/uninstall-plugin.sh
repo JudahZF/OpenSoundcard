@@ -5,7 +5,9 @@ usage() {
 	cat <<'USAGE'
 Usage: uninstall-plugin.sh [--dry-run] [--user] [--system]
 
-Removes the installed OpenSoundcard CoreAudio HAL driver.
+Removes the installed OpenSoundcard CoreAudio HAL driver, the shared bridge
+directory (/tmp/opensoundcard) and the driver's persisted config copy in the
+_coreaudiod cache directory.
 
 Defaults to the system HAL plug-in directory:
   /Library/Audio/Plug-Ins/HAL
@@ -24,6 +26,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUNDLE_NAME="OpenSoundcard.driver"
 INSTALL_DIR="${OSC_HAL_DIR:-/Library/Audio/Plug-Ins/HAL}"
 DRY_RUN=0
+BRIDGE_DIR="/tmp/opensoundcard"
+PERSISTED_CONFIG_NAME="org.opensoundcard.manager_control"
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -96,6 +100,22 @@ else
 fi
 
 if [[ "$removed_bundle" -eq 1 ]]; then
+	# The persisted copy lives in _coreaudiod's per-user cache directory.
+	if [[ "$DRY_RUN" -eq 1 ]]; then
+		echo "dry-run: sudo -u _coreaudiod sh -c 'rm -f \"\$(getconf DARWIN_USER_CACHE_DIR)$PERSISTED_CONFIG_NAME\"'"
+	else
+		sudo -u _coreaudiod /bin/sh -c \
+			'cache_dir="$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)" && /bin/rm -f "${cache_dir}$1"' \
+			sh "$PERSISTED_CONFIG_NAME" ||
+			echo "warning: could not remove the persisted driver config." >&2
+	fi
+
+	# Only clean up our own IPC entries. Never recursively remove a shared path.
+	if [[ ! -L "$BRIDGE_DIR" && -d "$BRIDGE_DIR" && -O "$BRIDGE_DIR" ]]; then
+		run rm -f "$BRIDGE_DIR"/{manager_control,manager_status,pcm_bridge,output_pcm_bridge}
+		run rmdir "$BRIDGE_DIR" || echo "Leaving nonempty $BRIDGE_DIR in place." >&2
+	fi
+
 	if [[ "$DRY_RUN" -eq 1 ]]; then
 		"$SCRIPT_DIR/restart-coreaudiod.sh" --dry-run
 	else

@@ -19,6 +19,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+_Static_assert(Tunnel == OPENSOUNDCARD_PROTOCOL_TUNNEL,
+               "OscProtocolProfile Tunnel must match the driver profile ID");
+
 #define OPENSOUNDCARD_BRIDGE_READ_FRAMES ((UInt32)256)
 #define OPENSOUNDCARD_BRIDGE_READ_SAMPLES                                      \
   ((size_t)OPENSOUNDCARD_MAX_CHANNEL_COUNT *                                   \
@@ -28,11 +31,15 @@
 #define OPENSOUNDCARD_BRIDGE_DRAIN_READ_LIMIT 8
 #define OPENSOUNDCARD_RING_PERIOD_COUNT ((UInt32)4)
 #define OPENSOUNDCARD_STATUS_INTERVAL_TICKS 100
+#define OPENSOUNDCARD_CONFIG_TEXT_BYTES 512
 
 typedef struct OpenSoundcardDeviceState {
   void *engine;
   void *output_engine;
   int bridge_dir_fd;
+  uid_t bridge_owner_uid;
+  bool bridge_owner_known;
+  char persisted_config[OPENSOUNDCARD_CONFIG_TEXT_BYTES];
   int pcm_bridge_fd;
   int output_pcm_bridge_fd;
   size_t pcm_bridge_pending_bytes;
@@ -56,6 +63,9 @@ static OpenSoundcardDeviceState g_device = {
     .engine = NULL,
     .output_engine = NULL,
     .bridge_dir_fd = -1,
+    .bridge_owner_uid = 0,
+    .bridge_owner_known = false,
+    .persisted_config = {0},
     .pcm_bridge_fd = -1,
     .output_pcm_bridge_fd = -1,
     .pcm_bridge_pending_bytes = 0,
@@ -74,13 +84,18 @@ static OpenSoundcardDeviceState g_device = {
     .initialized = false,
 };
 
+static bool OpenSoundcardProtocolHasOutput(UInt32 protocol_profile) {
+  return protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC ||
+         protocol_profile == OPENSOUNDCARD_PROTOCOL_AES67 ||
+         protocol_profile == OPENSOUNDCARD_PROTOCOL_TUNNEL;
+}
+
 static bool OpenSoundcardObjectExists(AudioObjectID object_id) {
   return object_id == kAudioObjectPlugInObject ||
          object_id == OPENSOUNDCARD_DEVICE_OBJECT_ID ||
          object_id == OPENSOUNDCARD_INPUT_STREAM_OBJECT_ID ||
          (object_id == OPENSOUNDCARD_OUTPUT_STREAM_OBJECT_ID &&
-          (g_device.protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC ||
-           g_device.protocol_profile == OPENSOUNDCARD_PROTOCOL_AES67));
+          OpenSoundcardProtocolHasOutput(g_device.protocol_profile));
 }
 
 static bool OpenSoundcardIsGlobalScope(AudioObjectPropertyScope scope) {
@@ -98,11 +113,6 @@ OpenSoundcardScopeExposesInputStream(AudioObjectPropertyScope scope) {
   return scope == kAudioObjectPropertyScopeGlobal ||
          scope == kAudioObjectPropertyScopeInput ||
          scope == kAudioObjectPropertyScopeWildcard;
-}
-
-static bool OpenSoundcardProtocolHasOutput(UInt32 protocol_profile) {
-  return protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC ||
-         protocol_profile == OPENSOUNDCARD_PROTOCOL_AES67;
 }
 
 static bool
@@ -128,17 +138,34 @@ typedef struct OpenSoundcardRuntimeConfig {
 static bool OpenSoundcardProtocolProfileAllowed(UInt32 value) {
   return value == OPENSOUNDCARD_PROTOCOL_GIGAACE ||
          value == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC ||
-         value == OPENSOUNDCARD_PROTOCOL_AES67;
+         value == OPENSOUNDCARD_PROTOCOL_AES67 ||
+         value == OPENSOUNDCARD_PROTOCOL_TUNNEL;
 }
 
 static Float64 OpenSoundcardSampleRateForProfile(UInt32 protocol_profile) {
-  if (protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC) {
+  switch (protocol_profile) {
+  case OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC:
     return OPENSOUNDCARD_ACE_SAMPLE_RATE;
-  }
-  if (protocol_profile == OPENSOUNDCARD_PROTOCOL_AES67) {
+  case OPENSOUNDCARD_PROTOCOL_AES67:
     return OPENSOUNDCARD_AES67_SAMPLE_RATE;
+  case OPENSOUNDCARD_PROTOCOL_TUNNEL:
+    return OPENSOUNDCARD_TUNNEL_SAMPLE_RATE;
+  default:
+    return OPENSOUNDCARD_GIGAACE_SAMPLE_RATE;
   }
-  return OPENSOUNDCARD_GIGAACE_SAMPLE_RATE;
+}
+
+static OscProtocolProfile OpenSoundcardFFIProfile(UInt32 protocol_profile) {
+  switch (protocol_profile) {
+  case OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC:
+    return AceClassic;
+  case OPENSOUNDCARD_PROTOCOL_AES67:
+    return Aes67;
+  case OPENSOUNDCARD_PROTOCOL_TUNNEL:
+    return Tunnel;
+  default:
+    return GigaAce;
+  }
 }
 
 static Float64 OpenSoundcardActiveSampleRate(void) {
@@ -158,7 +185,7 @@ static UInt32 OpenSoundcardActiveOutputChannelCount(void) {
   if (g_device.protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC) {
     return OPENSOUNDCARD_DEFAULT_CHANNEL_COUNT;
   }
-  if (g_device.protocol_profile == OPENSOUNDCARD_PROTOCOL_AES67) {
+  if (OpenSoundcardProtocolHasOutput(g_device.protocol_profile)) {
     return OpenSoundcardActiveChannelCount();
   }
   return 0;
@@ -191,34 +218,124 @@ static UInt32 OpenSoundcardParseUInt32(const char *value) {
   return (UInt32)parsed;
 }
 
-static bool OpenSoundcardOpenBridgeDirectory(void) {
+static void OpenSoundcardClosePcmBridge(void);
+static void OpenSoundcardCloseOutputPcmBridge(void);
+
+/* install-plugin.sh writes the intended manager UID into the bundle's
+ * Info.plist. Without it the bridge stays disabled. */
+static bool OpenSoundcardLoadBridgeOwner(uid_t *out_uid) {
+  CFBundleRef bundle =
+      CFBundleGetBundleWithIdentifier(CFSTR(OPENSOUNDCARD_BUNDLE_ID));
+  if (bundle == NULL) {
+    return false;
+  }
+  CFTypeRef value = CFBundleGetValueForInfoDictionaryKey(
+      bundle, CFSTR(OPENSOUNDCARD_BRIDGE_OWNER_UID_KEY));
+  SInt64 uid = 0;
+  if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+      !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &uid) ||
+      uid <= 0 || uid > (SInt64)UINT32_MAX || (uid_t)uid == getuid()) {
+    return false;
+  }
+  *out_uid = (uid_t)uid;
+  return true;
+}
+
+static bool OpenSoundcardBridgeDirectoryTrusted(int fd) {
+  struct stat status;
+  return fstat(fd, &status) == 0 && S_ISDIR(status.st_mode) &&
+         status.st_uid == g_device.bridge_owner_uid &&
+         (status.st_mode & 0077) == 0;
+}
+
+static bool OpenSoundcardBridgeFileOwnerAllowed(uid_t uid) {
+  return uid == getuid() || uid == g_device.bridge_owner_uid;
+}
+
+static void OpenSoundcardCloseBridgeDirectory(void) {
+  OpenSoundcardClosePcmBridge();
+  OpenSoundcardCloseOutputPcmBridge();
   if (g_device.bridge_dir_fd >= 0) {
-    return true;
+    close(g_device.bridge_dir_fd);
+    g_device.bridge_dir_fd = -1;
   }
+}
 
-  char path[PATH_MAX];
-  const int length = snprintf(path, sizeof(path), "%s%u",
-                              OPENSOUNDCARD_BRIDGE_DIRECTORY_PREFIX,
-                              (unsigned)getuid());
-  if (length <= 0 || (size_t)length >= sizeof(path)) {
+/* Opens or revalidates the shared bridge directory. Only init and the status
+ * tick call this, so a missing directory costs one lstat per status tick. The
+ * driver never creates the directory: the manager owns it. */
+static bool OpenSoundcardRefreshBridgeDirectory(void) {
+  if (!g_device.bridge_owner_known) {
     return false;
   }
-  if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+
+  struct stat path_status;
+  const bool path_exists =
+      lstat(OPENSOUNDCARD_BRIDGE_DIRECTORY_PATH, &path_status) == 0;
+  if (g_device.bridge_dir_fd >= 0) {
+    struct stat fd_status;
+    if (path_exists && fstat(g_device.bridge_dir_fd, &fd_status) == 0 &&
+        fd_status.st_dev == path_status.st_dev &&
+        fd_status.st_ino == path_status.st_ino &&
+        OpenSoundcardBridgeDirectoryTrusted(g_device.bridge_dir_fd)) {
+      return true;
+    }
+    OpenSoundcardCloseBridgeDirectory();
+  }
+  if (!path_exists) {
     return false;
   }
 
-  const int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  const int fd = open(OPENSOUNDCARD_BRIDGE_DIRECTORY_PATH,
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) {
     return false;
   }
-  struct stat status;
-  if (fstat(fd, &status) != 0 || !S_ISDIR(status.st_mode) ||
-      status.st_uid != getuid() || (status.st_mode & 0777) != 0700) {
+  if (!OpenSoundcardBridgeDirectoryTrusted(fd)) {
     close(fd);
     return false;
   }
   g_device.bridge_dir_fd = fd;
   return true;
+}
+
+/* Writes name via a temporary file and rename. New files inherit the bridge
+ * directory ACL, so the manager can read what the driver writes. */
+static bool OpenSoundcardWriteFileAtomically(int dir_fd, const char *name,
+                                             const void *bytes, size_t size) {
+  char temporary_name[NAME_MAX];
+  const int length =
+      snprintf(temporary_name, sizeof(temporary_name), ".%s.tmp", name);
+  if (length <= 0 || (size_t)length >= sizeof(temporary_name)) {
+    return false;
+  }
+  (void)unlinkat(dir_fd, temporary_name, 0);
+  const int fd =
+      openat(dir_fd, temporary_name,
+             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    return false;
+  }
+  const uint8_t *cursor = (const uint8_t *)bytes;
+  size_t remaining = size;
+  while (remaining > 0) {
+    const ssize_t written = write(fd, cursor, remaining);
+    if (written > 0) {
+      cursor += written;
+      remaining -= (size_t)written;
+    } else if (written < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  close(fd);
+  if (remaining == 0 &&
+      renameat(dir_fd, temporary_name, dir_fd, name) == 0) {
+    return true;
+  }
+  (void)unlinkat(dir_fd, temporary_name, 0);
+  return false;
 }
 
 static OpenSoundcardRuntimeConfig OpenSoundcardDefaultRuntimeConfig(void) {
@@ -262,39 +379,101 @@ OpenSoundcardApplyRuntimeConfigLine(OpenSoundcardRuntimeConfig *config,
   }
 }
 
-static OpenSoundcardRuntimeConfig OpenSoundcardLoadRuntimeConfig(void) {
-  OpenSoundcardRuntimeConfig config = OpenSoundcardDefaultRuntimeConfig();
-  if (!OpenSoundcardOpenBridgeDirectory()) {
-    return config;
+/* Reads a small regular config file owned by an allowed UID and parses it. */
+static bool OpenSoundcardReadRuntimeConfig(int dir_fd, const char *name,
+                                           uid_t allowed_uid,
+                                           OpenSoundcardRuntimeConfig *config) {
+  if (dir_fd < 0) {
+    return false;
   }
-
-  char buffer[512];
-  const int fd = openat(g_device.bridge_dir_fd,
-                        OPENSOUNDCARD_BRIDGE_CONTROL_NAME,
-                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  const int fd = openat(dir_fd, name,
+                        O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) {
-    return config;
+    return false;
   }
   struct stat status;
   if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) ||
-      status.st_uid != getuid()) {
+      (status.st_uid != getuid() && status.st_uid != allowed_uid)) {
     close(fd);
-    return config;
+    return false;
   }
+  char buffer[OPENSOUNDCARD_CONFIG_TEXT_BYTES];
   const ssize_t result = read(fd, buffer, sizeof(buffer) - 1);
   close(fd);
   if (result <= 0) {
-    return config;
+    return false;
   }
-  const size_t bytes_read = (size_t)result;
-  buffer[bytes_read] = '\0';
+  buffer[result] = '\0';
 
   char *saveptr = NULL;
   for (char *line = strtok_r(buffer, "\n", &saveptr); line != NULL;
        line = strtok_r(NULL, "\n", &saveptr)) {
-    OpenSoundcardApplyRuntimeConfigLine(&config, line);
+    OpenSoundcardApplyRuntimeConfigLine(config, line);
+  }
+  return true;
+}
+
+/* The sandboxed driver host may write only to temporary and cache directories.
+ * The _coreaudiod cache directory persists across reboots, unlike /tmp. */
+static int OpenSoundcardOpenCacheDirectory(void) {
+  char path[PATH_MAX];
+  const size_t length = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof(path));
+  if (length == 0 || length > sizeof(path)) {
+    return -1;
+  }
+  return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+static void
+OpenSoundcardPersistRuntimeConfig(const OpenSoundcardRuntimeConfig *config) {
+  char text[OPENSOUNDCARD_CONFIG_TEXT_BYTES];
+  const int length = snprintf(
+      text, sizeof(text),
+      "protocol_profile=%u\nchannel_count=%u\nbuffer_frames=%u\n",
+      (unsigned)config->protocol_profile, (unsigned)config->channel_count,
+      (unsigned)config->buffer_frames);
+  if (length <= 0 || (size_t)length >= sizeof(text) ||
+      strcmp(text, g_device.persisted_config) == 0) {
+    return;
+  }
+  const int dir_fd = OpenSoundcardOpenCacheDirectory();
+  if (dir_fd < 0) {
+    return;
+  }
+  if (OpenSoundcardWriteFileAtomically(dir_fd,
+                                       OPENSOUNDCARD_PERSISTED_CONFIG_NAME,
+                                       text, (size_t)length)) {
+    memcpy(g_device.persisted_config, text, (size_t)length + 1);
+  }
+  close(dir_fd);
+}
+
+/* Loads the manager's live config. When it is missing (for example after a
+ * reboot cleared /tmp) and use_persisted is set, falls back to the driver's
+ * persisted copy. A live config is persisted so the next driver start uses
+ * the same settings. */
+static OpenSoundcardRuntimeConfig
+OpenSoundcardLoadRuntimeConfig(bool use_persisted) {
+  OpenSoundcardRuntimeConfig config = OpenSoundcardDefaultRuntimeConfig();
+  if (OpenSoundcardReadRuntimeConfig(
+          g_device.bridge_dir_fd, OPENSOUNDCARD_BRIDGE_CONTROL_NAME,
+          g_device.bridge_owner_uid, &config)) {
+    OpenSoundcardPersistRuntimeConfig(&config);
+    return config;
   }
 
+  config = OpenSoundcardDefaultRuntimeConfig();
+  if (!use_persisted) {
+    return config;
+  }
+  const int cache_fd = OpenSoundcardOpenCacheDirectory();
+  if (cache_fd >= 0) {
+    (void)OpenSoundcardReadRuntimeConfig(cache_fd,
+                                         OPENSOUNDCARD_PERSISTED_CONFIG_NAME,
+                                         getuid(), &config);
+    close(cache_fd);
+  }
+  config.demo_tone_enabled = false;
   return config;
 }
 
@@ -539,7 +718,7 @@ static void OpenSoundcardCloseOutputPcmBridge(void) {
 }
 
 static bool OpenSoundcardEnsureBridgeFifo(const char *name) {
-  if (!OpenSoundcardOpenBridgeDirectory()) {
+  if (g_device.bridge_dir_fd < 0) {
     return false;
   }
   if (mkfifoat(g_device.bridge_dir_fd, name, 0600) != 0 && errno != EEXIST) {
@@ -551,7 +730,8 @@ static bool OpenSoundcardEnsureBridgeFifo(const char *name) {
       0) {
     return false;
   }
-  return S_ISFIFO(status.st_mode) && status.st_uid == getuid();
+  return S_ISFIFO(status.st_mode) &&
+         OpenSoundcardBridgeFileOwnerAllowed(status.st_uid);
 }
 
 static void OpenSoundcardEnsurePcmBridgeOpen(void) {
@@ -716,12 +896,10 @@ static void OpenSoundcardPublishStatus(void) {
 
   snapshot.sample_rate = OpenSoundcardActiveSampleRate();
   snapshot.channel_count = OpenSoundcardActiveChannelCount();
-  snapshot.protocol_profile =
-      g_device.protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC
-          ? AceClassic
-          : (g_device.protocol_profile == OPENSOUNDCARD_PROTOCOL_AES67
-                 ? Aes67
-                 : GigaAce);
+  /* The manager compares this with its selected buffer size, so report the
+   * configured IO buffer, not the internal ring capacity. */
+  snapshot.capacity_frames = OpenSoundcardActiveBufferFrames();
+  snapshot.protocol_profile = OpenSoundcardFFIProfile(g_device.protocol_profile);
   snapshot.input_channel_count = OpenSoundcardActiveChannelCount();
   snapshot.output_channel_count = OpenSoundcardActiveOutputChannelCount();
   snapshot.tx_packet_count = output_snapshot.packet_count;
@@ -732,36 +910,10 @@ static void OpenSoundcardPublishStatus(void) {
     snapshot.state = Stopped;
   }
 
-  if (!OpenSoundcardOpenBridgeDirectory()) {
-    return;
-  }
-  const char *temporary_name = ".manager_status.tmp";
-  (void)unlinkat(g_device.bridge_dir_fd, temporary_name, 0);
-  const int fd = openat(g_device.bridge_dir_fd, temporary_name,
-                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                        0600);
-  if (fd < 0) {
-    return;
-  }
-  const uint8_t *cursor = (const uint8_t *)&snapshot;
-  size_t remaining = sizeof(snapshot);
-  while (remaining > 0) {
-    const ssize_t written = write(fd, cursor, remaining);
-    if (written > 0) {
-      cursor += written;
-      remaining -= (size_t)written;
-    } else if (written < 0 && errno == EINTR) {
-      continue;
-    } else {
-      break;
-    }
-  }
-  close(fd);
-  if (remaining == 0) {
-    (void)renameat(g_device.bridge_dir_fd, temporary_name,
-                   g_device.bridge_dir_fd, OPENSOUNDCARD_BRIDGE_STATUS_NAME);
-  } else {
-    (void)unlinkat(g_device.bridge_dir_fd, temporary_name, 0);
+  if (g_device.bridge_dir_fd >= 0) {
+    (void)OpenSoundcardWriteFileAtomically(g_device.bridge_dir_fd,
+                                           OPENSOUNDCARD_BRIDGE_STATUS_NAME,
+                                           &snapshot, sizeof(snapshot));
   }
 }
 
@@ -839,8 +991,9 @@ static void *OpenSoundcardBridgeThread(void *context) {
   while (!atomic_load_explicit(&g_device.bridge_stop,
                                memory_order_relaxed)) {
     if (ticks % OPENSOUNDCARD_STATUS_INTERVAL_TICKS == 0) {
+      (void)OpenSoundcardRefreshBridgeDirectory();
       const OpenSoundcardRuntimeConfig config =
-          OpenSoundcardLoadRuntimeConfig();
+          OpenSoundcardLoadRuntimeConfig(false);
       atomic_store_explicit(&g_device.demo_tone_enabled,
                             config.demo_tone_enabled, memory_order_relaxed);
       OpenSoundcardPublishStatus();
@@ -865,7 +1018,11 @@ bool OpenSoundcardDeviceInitialize(void) {
     return true;
   }
 
-  const OpenSoundcardRuntimeConfig config = OpenSoundcardLoadRuntimeConfig();
+  g_device.bridge_owner_known =
+      OpenSoundcardLoadBridgeOwner(&g_device.bridge_owner_uid);
+  (void)OpenSoundcardRefreshBridgeDirectory();
+  const OpenSoundcardRuntimeConfig config =
+      OpenSoundcardLoadRuntimeConfig(true);
   g_device.protocol_profile = config.protocol_profile;
   g_device.channel_count =
       config.protocol_profile == OPENSOUNDCARD_PROTOCOL_ACE_CLASSIC
@@ -939,10 +1096,7 @@ void OpenSoundcardDeviceDestroy(void) {
                         memory_order_relaxed);
   g_device.initialized = false;
   OpenSoundcardPublishStatus();
-  if (g_device.bridge_dir_fd >= 0) {
-    close(g_device.bridge_dir_fd);
-    g_device.bridge_dir_fd = -1;
-  }
+  OpenSoundcardCloseBridgeDirectory();
 }
 
 Boolean
@@ -1282,8 +1436,8 @@ OSStatus OpenSoundcardDeviceGetPropertyData(
       return OpenSoundcardCopyCFString(
           data_size, out_data_size, out_data,
           object_id == OPENSOUNDCARD_INPUT_STREAM_OBJECT_ID
-              ? "OpenSoundcard A&H Input Stream"
-              : "OpenSoundcard A&H Output Stream");
+              ? "OpenSoundcard Input Stream"
+              : "OpenSoundcard Output Stream");
     case kAudioObjectPropertyOwnedObjects:
       return OpenSoundcardCopyEmptyObjectList(data_size, out_data_size,
                                               out_data);

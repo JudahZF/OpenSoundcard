@@ -55,20 +55,22 @@ pub fn decode_audio(
 
     match profile {
         ProtocolProfile::GigaAce => {
-            let decoded = gigaace::decode_frame(frame, max_channels).map_err(gigaace_error)?;
-            if output.len() < decoded.channel_count {
-                return Err(ProtocolError::OutputBufferTooSmall);
+            let decoded = gigaace::decode_wire(frame).map_err(gigaace_error)?;
+            let channel_count = max_channels.min(decoded.audio.len());
+            let samples = output
+                .get_mut(..channel_count)
+                .ok_or(ProtocolError::OutputBufferTooSmall)?;
+            for (sample, word) in samples.iter_mut().zip(&decoded.audio) {
+                *sample = word.to_f32();
             }
-
-            output[..decoded.channel_count].copy_from_slice(&decoded.pcm);
             Ok(FrameInfo {
                 profile,
                 sample_rate: sample_rate(profile),
-                channel_count: decoded.channel_count,
+                channel_count,
                 frame_len: frame.len(),
-                ethertype: decoded.ethertype,
+                ethertype: decoded.type_or_len,
                 vlan_tci: None,
-                flags: decoded.stream_type as u32,
+                flags: u32::from(decoded.tx_format.0),
                 sequence: decoded.counter as u32,
             })
         }
@@ -109,6 +111,8 @@ fn gigaace_error(error: gigaace::DecodeError) -> ProtocolError {
         gigaace::DecodeError::NonBroadcastDestination { .. } => {
             ProtocolError::NonBroadcastDestination
         }
-        gigaace::DecodeError::IncorrectEthertype { .. } => ProtocolError::UnsupportedFrameShape,
+        gigaace::DecodeError::IncorrectEthertype { .. } | gigaace::DecodeError::InvalidWire(_) => {
+            ProtocolError::UnsupportedFrameShape
+        }
     }
 }

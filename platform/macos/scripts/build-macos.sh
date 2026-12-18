@@ -9,7 +9,7 @@ Builds the OpenSoundcard macOS artifacts:
   - Rust release library for opensoundcard-core
   - generated C FFI header
   - CoreAudio HAL .driver bundle
-  - manager app, if an Xcode project has been added
+  - OpenSoundcard Manager app
 
 Environment overrides:
   OSC_BUILD_DIR   Output directory. Defaults to <repo>/target/macos.
@@ -53,12 +53,11 @@ run_with_nix_dev_shell() {
 }
 
 build_rust_release_library() {
-	if ! command -v cargo >/dev/null 2>&1; then
-		run_with_nix_dev_shell cargo build --release -p opensoundcard-core
-		return 0
+	if command -v cargo >/dev/null 2>&1; then
+		cargo build --locked --release -p opensoundcard-core
+	else
+		run_with_nix_dev_shell cargo build --locked --release -p opensoundcard-core
 	fi
-
-	run_with_nix_dev_shell cargo build --release -p opensoundcard-core
 }
 
 generate_ffi_header() {

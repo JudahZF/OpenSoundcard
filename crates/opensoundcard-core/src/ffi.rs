@@ -714,6 +714,7 @@ pub extern "C" fn osc_protocol_sample_rate(profile: u32) -> u32 {
     match profile_to_protocol(profile) {
         Some(protocol) => allen_heath::sample_rate(protocol),
         None if profile == OscProtocolProfile::Aes67 as u32 => aes67::AES67_SAMPLE_RATE,
+        None if profile == OscProtocolProfile::Tunnel as u32 => 96_000,
         None => 0,
     }
 }
@@ -724,6 +725,9 @@ pub extern "C" fn osc_protocol_default_channel_count(profile: u32) -> u32 {
     match profile_to_protocol(profile) {
         Some(protocol) => allen_heath::default_channel_count(protocol) as u32,
         None if profile == OscProtocolProfile::Aes67 as u32 => aes67::MAX_CHANNELS as u32,
+        None if profile == OscProtocolProfile::Tunnel as u32 => {
+            crate::ring::OSC_CHANNEL_COUNT as u32
+        }
         None => 0,
     }
 }
@@ -1055,6 +1059,7 @@ pub unsafe extern "C" fn osc_engine_destroy(engine: *mut c_void) {
 /// `engine` must be either null or a live pointer returned by
 /// `osc_engine_create`. When `frame_count` is non-zero, `output` must point to
 /// writable storage for `frame_count * channel_count` float samples.
+/// Only one thread may read this engine at a time.
 pub unsafe extern "C" fn osc_engine_read_interleaved(
     engine: *mut c_void,
     output: *mut f32,
@@ -1078,7 +1083,7 @@ pub unsafe extern "C" fn osc_engine_read_interleaved(
 
     let output = unsafe { slice::from_raw_parts_mut(output, sample_count) };
     let previous_underruns = engine.ring.underrun_count();
-    let frames_read = engine.ring.read_interleaved(output);
+    let frames_read = unsafe { engine.ring.read_interleaved(output) };
 
     if engine.state.load(Ordering::Relaxed) == OscStreamState::Running as i32
         && engine.ring.underrun_count() > previous_underruns
@@ -1099,6 +1104,7 @@ pub unsafe extern "C" fn osc_engine_read_interleaved(
 /// `engine` must be either null or a live pointer returned by
 /// `osc_engine_create`. When `frame_count` is non-zero, `input` must point to
 /// readable storage for `frame_count * channel_count` float samples.
+/// Only one thread may write this engine at a time.
 pub unsafe extern "C" fn osc_engine_write_interleaved(
     engine: *mut c_void,
     input: *const f32,
@@ -1121,7 +1127,7 @@ pub unsafe extern "C" fn osc_engine_write_interleaved(
     }
 
     let input = unsafe { slice::from_raw_parts(input, sample_count) };
-    let frames_written = engine.ring.write_interleaved(input);
+    let frames_written = unsafe { engine.ring.write_interleaved(input) };
     engine.packet_count.fetch_add(1, Ordering::Relaxed);
     engine
         .decoded_frame_count

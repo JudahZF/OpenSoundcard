@@ -24,7 +24,7 @@ struct InstallScriptPath: Identifiable, Hashable {
 }
 
 struct DeviceInstallState {
-  static let deviceName = "OpenSoundcard A&H"
+  static let deviceName = "OpenSoundcard"
   static let legacyDeviceName = "OpenSoundcard GigaACE"
 
   var installedPlugins: [InstalledHALPlugin]

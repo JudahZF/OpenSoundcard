@@ -173,6 +173,7 @@ struct CaptureControllerSnapshot {
   var txUnderrunCount: UInt64 = 0
   var outputBridgeAvailable = false
   var lastTxError: String?
+  var tunnelStatus = "Stopped"
   var aes67SelectedStream = "Waiting"
   var aes67DiscoverySource = "None"
   var aes67PtpStatus = "None"
@@ -309,7 +310,7 @@ private struct Aes67PcmJitterBuffer {
     let cycle = highestSequence & ~0xFFFF
     let candidate = cycle | UInt64(sequence)
     if candidate + 0x8000 < highestSequence { return candidate + 0x1_0000 }
-    if candidate > highestSequence + 0x8000 { return candidate - 0x1_0000 }
+    if candidate > highestSequence + 0x8000 { return cycle == 0 ? 0 : candidate - 0x1_0000 }
     return candidate
   }
 }
@@ -589,17 +590,25 @@ final class CaptureController: @unchecked Sendable {
     sourceMacAddress: String?
   ) {
     do {
+      let filter: String
+      switch profile {
+      case .tunnel:
+        try runTunnel(
+          runID: runID, interfaceName: interfaceName, address: sourceIpAddress,
+          channelCount: channelCount)
+        finishRun(runID)
+        return
+      case .gigaAce:
+        // 0x04ee is a length field. "ether proto" would match an LLC byte.
+        filter = "ether broadcast and ether[12:2] = 0x04ee"
+      case .aceClassic:
+        filter = "ether broadcast"
+      case .aes67:
+        filter = "udp and (ip multicast or port 319 or port 320 or port 9875)"
+      }
       let pcapLibrary = try PcapLibrary.shared
       let pcap = try pcapLibrary.openLive(interfaceName: interfaceName)
-      let filter =
-        switch profile {
-        case .gigaAce:
-          "ether proto 0x04ee"
-        case .aceClassic:
-          "ether broadcast"
-        case .aes67:
-          "udp and (ip multicast or port 319 or port 320 or port 9875)"
-        }
+      defer { pcapLibrary.close(pcap) }
       try pcapLibrary.setFilter(handle: pcap, expression: filter)
       let pcmBridge = PCMBridgeWriter()
       let sourceMac = Self.parseMacAddress(sourceMacAddress)
@@ -609,6 +618,9 @@ final class CaptureController: @unchecked Sendable {
       var aes67Control: Aes67ControlHandle?
       var aes67Session: Aes67Session?
       if profile == .aes67 {
+        guard sourceIp != 0 else {
+          throw PcapError.openFailed("AES67 requires an interface with an IPv4 address.")
+        }
         guard
           let samplesPerPacket = Self.aes67SamplesPerPacket(
             channelCount: channelCount, mtu: Int(interfaceMtu))
@@ -621,23 +633,24 @@ final class CaptureController: @unchecked Sendable {
           channelCount: channelCount,
           samplesPerPacket: samplesPerPacket
         )
-        if let aes67Control {
-          aes67Session = Aes67Session(
-            controlHandle: aes67Control,
-            transmitter: aes67TransmitController
-          )
-          _ = osc_aes67_control_start(aes67Control)
-          aes67TransmitController.start(
-            interfaceName: interfaceName,
-            channelCount: channelCount,
-            sourceIp: sourceIp,
-            sourceMac: sourceMac,
-            samplesPerPacket: samplesPerPacket,
-            mtu: Int(interfaceMtu),
-            controlAddress: UInt(bitPattern: aes67Control)
-          ) { [weak self] snapshot in
-            self?.applyAes67TransmitSnapshot(snapshot, runID: runID)
-          }
+        guard let aes67Control else { throw Aes67TransmitError.invalidControlHandle }
+        aes67Session = Aes67Session(
+          controlHandle: aes67Control,
+          transmitter: aes67TransmitController
+        )
+        guard osc_aes67_control_start(aes67Control) else {
+          throw Aes67TransmitError.invalidControlHandle
+        }
+        aes67TransmitController.start(
+          interfaceName: interfaceName,
+          channelCount: channelCount,
+          sourceIp: sourceIp,
+          sourceMac: sourceMac,
+          samplesPerPacket: samplesPerPacket,
+          mtu: Int(interfaceMtu),
+          controlAddress: UInt(bitPattern: aes67Control)
+        ) { [weak self] snapshot in
+          self?.applyAes67TransmitSnapshot(snapshot, runID: runID)
         }
       } else if profile.supportsTransmit {
         aceTransmitController.start(
@@ -722,14 +735,12 @@ final class CaptureController: @unchecked Sendable {
         worker.updateAes67Control(aes67Control)
         publishWorkerSnapshot(worker, runID: runID)
       } catch {
-        try? PcapLibrary.shared.close(pcap)
         aceTransmitController.stopAndJoin()
         aes67Session?.stopAndJoin()
         failRun(runID, error: error)
         return
       }
 
-      try? PcapLibrary.shared.close(pcap)
       aceTransmitController.stopAndJoin()
       aes67Session?.stopAndJoin()
       finishRun(runID)
@@ -738,6 +749,68 @@ final class CaptureController: @unchecked Sendable {
       aes67TransmitController.stop()
       failRun(runID, error: error)
     }
+  }
+
+  private func runTunnel(
+    runID: UUID, interfaceName: String, address: String?, channelCount: Int
+  ) throws {
+    guard let address, let ip = Self.ipv4AddressValue(address),
+      let prefix = InterfaceMetadata.snapshotByName()[interfaceName]?.prefixes[address]
+    else {
+      throw PcapError.openFailed("Tunnel requires an interface with an IPv4 address.")
+    }
+    let dir = URL.applicationSupportDirectory.appending(path: "OpenSoundcard/Tunnel")
+    try FileManager.default.createDirectory(
+      at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var message = [CChar](repeating: 0, count: 512)
+    let capacity = UInt(message.count)
+    guard
+      let session = osc_tunnel_start(
+        ip, prefix, UInt16(channelCount), dir.path, &message, capacity)
+    else {
+      throw PcapError.openFailed(Self.tunnelMessage(message))
+    }
+    defer { osc_tunnel_stop(session) }
+    let capture = PCMBridgeWriter()
+    let playback = OutputPCMBridgeReader()
+    let frames = 48
+    let count = UInt(frames * channelCount)
+    var input = [Float32](repeating: 0, count: Int(count))
+    var output = input
+    var totalFrames: UInt64 = 0
+    var lastPublish: UInt64 = 0
+    setRunCapturing(runID)
+    while !stopRequested(runID) {
+      // The network callback owns pacing. Drain several half-millisecond
+      // buffers after a late wakeup, without starving cancellation.
+      for _ in 0..<8 {
+        guard osc_tunnel_transfer(session, &input, count, false) else { break }
+        capture.write(input)
+        totalFrames += UInt64(frames)
+      }
+      for _ in 0..<8 {
+        guard playback.readFrames(into: &output) else { break }
+        if !osc_tunnel_transfer(session, &output, count, true) { break }
+      }
+      let now = DispatchTime.now().uptimeNanoseconds
+      if now &- lastPublish >= 250_000_000 {
+        let packets = osc_tunnel_status(session, &message, capacity)
+        let state = Self.tunnelMessage(message)
+        queue.sync {
+          guard activeRunID == runID else { return }
+          current.tunnelStatus = state
+          current.packetCount = packets
+          current.decodedFrameCount = totalFrames
+          current.outputBridgeAvailable = playback.isAvailable
+        }
+        lastPublish = now
+      }
+      usleep(250)
+    }
+  }
+
+  private static func tunnelMessage(_ message: [CChar]) -> String {
+    String(decoding: message.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
   }
 
   private func stopRequested(_ runID: UUID) -> Bool {
@@ -903,15 +976,15 @@ final class CaptureController: @unchecked Sendable {
     sourceIp: UInt32,
     channelCount: Int
   ) -> Aes67DecodeOutcome {
-    data.withUnsafeBytes { bytes in
-      _ = osc_aes67_control_observe_rtp(
+    let accepted = data.withUnsafeBytes { bytes in
+      osc_aes67_control_observe_rtp(
         controlHandle,
         bytes.bindMemory(to: UInt8.self).baseAddress,
         UInt(data.count)
       )
     }
 
-    guard let selected = selectedAes67Stream(controlHandle) else {
+    guard accepted, let selected = selectedAes67Stream(controlHandle) else {
       return Aes67DecodeOutcome(samples: nil, info: nil, error: nil, unsupported: false)
     }
 
@@ -1609,7 +1682,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
         }
 
         try pcapLibrary.inject(handle: pcap, frame: Data(outFrame.prefix(Int(outLen))))
-        sequence = sequence &+ 1
+        sequence = (sequence &+ 1) & 0xffff
         timestamp = timestamp &+ UInt32(samplesPerPacket)
         worker.state = .transmitting
         worker.packetCount += 1
@@ -1935,6 +2008,7 @@ struct PcapBpfProgram {
 
 private struct InterfaceMetadata {
   var addresses: [String] = []
+  var prefixes: [String: UInt8] = [:]
   var macAddress: String?
   var linkSpeedBitsPerSecond: UInt64?
   var mtu: UInt32?
@@ -1967,6 +2041,13 @@ private struct InterfaceMetadata {
               !metadata.addresses.contains(addressText)
             {
               metadata.addresses.append(addressText)
+              if Int32(address.pointee.sa_family) == AF_INET, let mask = interface.ifa_netmask {
+                metadata.prefixes[addressText] = mask.withMemoryRebound(
+                  to: sockaddr_in.self, capacity: 1
+                ) {
+                  UInt8($0.pointee.sin_addr.s_addr.nonzeroBitCount)
+                }
+              }
             }
           case AF_LINK:
             metadata.macAddress = macAddress(from: address) ?? metadata.macAddress

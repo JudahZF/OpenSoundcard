@@ -36,12 +36,13 @@ typedef enum OscProtocolResult {
 } OscProtocolResult;
 
 /**
- * A&H protocol profile selected for packet decode/encode.
+ * Network protocol profile selected for packet decode/encode.
  */
 typedef enum OscProtocolProfile {
   GigaAce = 0,
   AceClassic = 1,
   Aes67 = 2,
+  Tunnel = 3,
 } OscProtocolProfile;
 
 /**
@@ -63,6 +64,8 @@ typedef enum OscStreamState {
   Underrun = 3,
   Error = 4,
 } OscStreamState;
+
+typedef struct OscTunnel OscTunnel;
 
 /**
  * Static metadata for one experimental stagebox identity variant.
@@ -473,6 +476,7 @@ void osc_engine_destroy(void *engine);
  * `engine` must be either null or a live pointer returned by
  * `osc_engine_create`. When `frame_count` is non-zero, `output` must point to
  * writable storage for `frame_count * channel_count` float samples.
+ * Only one thread may read this engine at a time.
  */
 uint32_t osc_engine_read_interleaved(void *engine, float *output, uint32_t frame_count);
 
@@ -484,6 +488,7 @@ uint32_t osc_engine_read_interleaved(void *engine, float *output, uint32_t frame
  * `engine` must be either null or a live pointer returned by
  * `osc_engine_create`. When `frame_count` is non-zero, `input` must point to
  * readable storage for `frame_count * channel_count` float samples.
+ * Only one thread may write this engine at a time.
  */
 void osc_engine_write_interleaved(void *engine, const float *input, uint32_t frame_count);
 
@@ -507,5 +512,39 @@ void osc_engine_get_status(void *engine, struct OscStatusSnapshot *out_status);
  * `osc_engine_create`.
  */
 void osc_engine_set_running(void *engine, bool running);
+
+/**
+ * Start a Tunnel host. IPv4 is a host-order integer (127.0.0.1 = 0x7f000001).
+ * # Safety
+ * dir is a terminated UTF-8 string, error is writable for capacity bytes.
+ * Use the returned handle on one thread and stop it once.
+ */
+struct OscTunnel *osc_tunnel_start(uint32_t ip,
+                                   uint8_t prefix,
+                                   uint16_t channels,
+                                   const char *dir,
+                                   char *error,
+                                   uintptr_t capacity);
+
+/**
+ * Move a complete interleaved buffer in either direction. False means full or empty.
+ * # Safety
+ * session must be live and exclusive. pcm is writable for samples floats, or
+ * readable for samples floats when playback is true.
+ */
+bool osc_tunnel_transfer(struct OscTunnel *session, float *pcm, uintptr_t samples, bool playback);
+
+/**
+ * Return received media packets and describe adoption and PTP state.
+ * # Safety
+ * session must be live and exclusive. out is writable for capacity bytes.
+ */
+uint64_t osc_tunnel_status(const struct OscTunnel *session, char *out, uintptr_t capacity);
+
+/**
+ * # Safety
+ * Stop a live handle exactly once after the last transfer.
+ */
+void osc_tunnel_stop(struct OscTunnel *session);
 
 #endif  /* OPENSOUNDCARD_FFI_H */

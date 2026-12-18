@@ -221,7 +221,10 @@ pub fn multicast_mac(ip: Ipv4Addr) -> [u8; 6] {
 }
 
 pub fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = ones_complement_sum(bytes, 0);
+    finish_checksum(ones_complement_sum(bytes, 0))
+}
+
+fn finish_checksum(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
@@ -229,14 +232,10 @@ pub fn checksum(bytes: &[u8]) -> u16 {
 }
 
 pub fn udp_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(12 + udp.len() + udp.len() % 2);
-    pseudo.extend_from_slice(&src_ip.octets());
-    pseudo.extend_from_slice(&dst_ip.octets());
-    pseudo.push(0);
-    pseudo.push(IPV4_PROTOCOL_UDP);
-    pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
-    pseudo.extend_from_slice(udp);
-    checksum(&pseudo)
+    let sum = u32::from(IPV4_PROTOCOL_UDP) + udp.len() as u32;
+    let sum = ones_complement_sum(&src_ip.octets(), sum);
+    let sum = ones_complement_sum(&dst_ip.octets(), sum);
+    finish_checksum(ones_complement_sum(udp, sum))
 }
 
 fn normalize_udp_checksum(checksum: u16) -> u16 {

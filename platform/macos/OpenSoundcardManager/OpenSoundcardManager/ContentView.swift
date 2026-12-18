@@ -12,7 +12,7 @@ struct ContentView: View {
           DeviceSection()
           SettingsSection()
           CaptureSection()
-          StageboxSection()
+          if statusModel.selectedProtocolProfile == .gigaAce { StageboxSection() }
           BufferSection()
           ControlsSection()
           DiagnosticsSection()
@@ -33,7 +33,7 @@ struct ContentView: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text("OpenSoundcard A&H")
+      Text("OpenSoundcard")
         .font(.system(size: 28, weight: .semibold))
       HStack(spacing: 10) {
         StatePill(text: statusModel.captureState, tone: statusModel.captureTone)
@@ -51,7 +51,7 @@ struct StatusPopoverView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("OpenSoundcard A&H")
+      Text("OpenSoundcard")
         .font(.headline)
 
       StatusRow(label: "CoreAudio Plug-in", value: statusModel.pluginStatus)
@@ -68,6 +68,7 @@ struct StatusPopoverView: View {
         Button(statusModel.captureButtonTitle) {
           statusModel.toggleCapture()
         }
+        .disabled(!statusModel.isRunning && statusModel.hasPendingHALSettings)
         Button(statusModel.demoToneButtonTitle) {
           statusModel.toggleDemoTone()
         }
@@ -91,13 +92,17 @@ private struct DeviceSection: View {
       if let restartSuggestion = statusModel.installRestartSuggestion {
         StatusRow(label: "Restart Suggestion", value: restartSuggestion)
       }
-      ForEach(statusModel.installScriptPaths) { scriptPath in
-        StatusRow(label: scriptPath.label, value: scriptPath.url.path)
+      DisclosureGroup("Installation scripts") {
+        ForEach(statusModel.installScriptPaths) { scriptPath in
+          StatusRow(label: scriptPath.label, value: scriptPath.url.path)
+        }
       }
-      StatusRow(label: "Sample Rate", value: statusModel.sampleRateText)
-      StatusRow(label: "Protocol", value: statusModel.activeProtocolText)
-      StatusRow(label: "Input Channels", value: statusModel.inputChannelsText)
-      StatusRow(label: "Output Channels", value: statusModel.outputChannelsText)
+      if statusModel.bridgeConnected {
+        StatusRow(label: "Sample Rate", value: statusModel.sampleRateText)
+        StatusRow(label: "Protocol", value: statusModel.activeProtocolText)
+        StatusRow(label: "Input Channels", value: statusModel.inputChannelsText)
+        StatusRow(label: "Output Channels", value: statusModel.outputChannelsText)
+      }
     }
   }
 }
@@ -119,6 +124,7 @@ private struct SettingsSection: View {
         }
       }
       .pickerStyle(.segmented)
+      .disabled(statusModel.isRunning)
 
       Picker(
         "Channels",
@@ -157,16 +163,25 @@ private struct SettingsSection: View {
 
       StatusRow(label: "Protocol", value: statusModel.selectedProtocolText)
       StatusRow(label: "Status", value: statusModel.profileStatusText)
+      if statusModel.selectedProtocolProfile == .tunnel {
+        StatusRow(label: "PTP ports", value: "15319 / 15320")
+      }
       StatusRow(label: "Sample Rate", value: statusModel.selectedSampleRateText)
       StatusRow(label: "Encoding", value: statusModel.encodingText)
       StatusRow(label: "Target Input Channels", value: statusModel.selectedInputChannelsText)
       StatusRow(label: "Target Output Channels", value: statusModel.selectedOutputChannelsText)
-      StatusRow(label: "Active Input Channels", value: statusModel.inputChannelsText)
-      StatusRow(label: "Active Output Channels", value: statusModel.outputChannelsText)
+      if statusModel.bridgeConnected {
+        StatusRow(label: "Active Input Channels", value: statusModel.inputChannelsText)
+        StatusRow(label: "Active Output Channels", value: statusModel.outputChannelsText)
+      }
       StatusRow(label: "Target Buffer", value: statusModel.selectedBufferFramesText)
-      StatusRow(label: "Active Buffer", value: statusModel.activeBufferFramesText)
+      if statusModel.bridgeConnected {
+        StatusRow(label: "Active Buffer", value: statusModel.activeBufferFramesText)
+      }
       StatusRow(label: "Target Latency", value: statusModel.selectedLatencyText)
-      StatusRow(label: "Active Latency", value: statusModel.activeLatencyText)
+      if statusModel.bridgeConnected {
+        StatusRow(label: "Active Latency", value: statusModel.activeLatencyText)
+      }
       StatusRow(label: "Settings", value: statusModel.settingsApplyStateText)
     }
   }
@@ -204,6 +219,10 @@ private struct CaptureSection: View {
         .help("Refresh interfaces")
         .disabled(statusModel.isInterfaceSelectionDisabled)
       }
+      Button(statusModel.captureButtonTitle) {
+        statusModel.toggleCapture()
+      }
+      .disabled(!statusModel.isRunning && statusModel.hasPendingHALSettings)
       StatusRow(label: "Interface", value: statusModel.selectedInterfaceDisplayName)
       StatusRow(label: "Description", value: statusModel.selectedInterfaceDescriptionText)
       StatusRow(label: "IP addresses", value: statusModel.selectedInterfaceIPText)
@@ -214,25 +233,39 @@ private struct CaptureSection: View {
       StatusRow(label: "State", value: statusModel.captureState)
       StatusRow(label: "Packets/sec", value: statusModel.packetsPerSecondText)
       StatusRow(label: "Decoded frames/sec", value: statusModel.decodedFramesPerSecondText)
-      StatusRow(label: "ACE TX", value: statusModel.aceTransmitStatusText)
-      StatusRow(label: "AES67 TX", value: statusModel.aes67TransmitStatusText)
-      StatusRow(label: "AES67 stream", value: statusModel.aes67SelectedStreamText)
-      StatusRow(label: "AES67 discovery", value: statusModel.aes67DiscoverySourceText)
-      StatusRow(label: "AES67 PTP", value: statusModel.aes67PtpStatusText)
-      StatusRow(label: "AES67 SAP", value: statusModel.aes67SapStateText)
-      StatusRow(label: "AES67 mDNS", value: statusModel.aes67MdnsStateText)
-      StatusRow(label: "AES67 RTSP", value: statusModel.aes67RtspStateText)
-      StatusRow(label: "AES67 RTP loss", value: statusModel.aes67RtpLossText)
-      StatusRow(label: "AES67 jitter", value: statusModel.aes67JitterText)
-      StatusRow(label: "AES67 sequence resets", value: statusModel.aes67SequenceResetsText)
-      StatusRow(label: "AES67 unsupported", value: statusModel.aes67UnsupportedStreamsText)
-      StatusRow(label: "AES67 late packets", value: statusModel.aes67LatePacketsText)
-      StatusRow(label: "AES67 duplicates", value: statusModel.aes67DuplicatePacketsText)
-      StatusRow(label: "AES67 reordered", value: statusModel.aes67ReorderedPacketsText)
-      StatusRow(label: "AES67 concealed frames", value: statusModel.aes67ConcealedFramesText)
-      StatusRow(label: "TX packets/sec", value: statusModel.txPacketRateText)
-      StatusRow(label: "Output FIFO", value: statusModel.outputBridgeStatusText)
-      StatusRow(label: "Observed ACE shape", value: statusModel.observedAceFrameShapeText)
+      switch statusModel.selectedProtocolProfile {
+      case .tunnel:
+        StatusRow(label: "Tunnel", value: statusModel.tunnelStatusText)
+      case .aceClassic:
+        StatusRow(label: "ACE TX", value: statusModel.aceTransmitStatusText)
+        StatusRow(label: "Observed ACE shape", value: statusModel.observedAceFrameShapeText)
+      case .aes67:
+        StatusRow(label: "AES67 TX", value: statusModel.aes67TransmitStatusText)
+        StatusRow(label: "AES67 stream", value: statusModel.aes67SelectedStreamText)
+        StatusRow(label: "AES67 discovery", value: statusModel.aes67DiscoverySourceText)
+        StatusRow(label: "AES67 PTP", value: statusModel.aes67PtpStatusText)
+        StatusRow(label: "AES67 SAP", value: statusModel.aes67SapStateText)
+        StatusRow(label: "AES67 mDNS", value: statusModel.aes67MdnsStateText)
+        StatusRow(label: "AES67 RTSP", value: statusModel.aes67RtspStateText)
+        StatusRow(label: "AES67 RTP loss", value: statusModel.aes67RtpLossText)
+        StatusRow(label: "AES67 jitter", value: statusModel.aes67JitterText)
+        StatusRow(label: "AES67 sequence resets", value: statusModel.aes67SequenceResetsText)
+        StatusRow(label: "AES67 unsupported", value: statusModel.aes67UnsupportedStreamsText)
+        StatusRow(label: "AES67 late packets", value: statusModel.aes67LatePacketsText)
+        StatusRow(label: "AES67 duplicates", value: statusModel.aes67DuplicatePacketsText)
+        StatusRow(label: "AES67 reordered", value: statusModel.aes67ReorderedPacketsText)
+        StatusRow(label: "AES67 concealed frames", value: statusModel.aes67ConcealedFramesText)
+      case .gigaAce:
+        EmptyView()
+      }
+      if statusModel.selectedProtocolProfile == .aceClassic
+        || statusModel.selectedProtocolProfile == .aes67
+      {
+        StatusRow(label: "TX packets/sec", value: statusModel.txPacketRateText)
+      }
+      if statusModel.selectedProtocolProfile.supportsTransmit {
+        StatusRow(label: "Output FIFO", value: statusModel.outputBridgeStatusText)
+      }
       if statusModel.lastErrorText != "None" {
         StatusRow(label: "Last error", value: statusModel.lastErrorText)
       }
@@ -307,16 +340,6 @@ private struct ControlsSection: View {
   var body: some View {
     PanelSection(title: "Controls") {
       VStack(alignment: .leading, spacing: 10) {
-        ControlButton(title: "Start Capture", systemImage: "play.fill") {
-          statusModel.startCapture()
-        }
-        .disabled(statusModel.isRunning)
-
-        ControlButton(title: "Stop Capture", systemImage: "stop.fill") {
-          statusModel.stopCapture()
-        }
-        .disabled(!statusModel.isRunning && !statusModel.demoToneEnabled)
-
         ControlButton(title: statusModel.demoToneButtonTitle, systemImage: "waveform") {
           statusModel.toggleDemoTone()
         }

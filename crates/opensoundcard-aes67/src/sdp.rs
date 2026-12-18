@@ -102,7 +102,8 @@ pub fn to_sdp(stream: &AudioStream) -> String {
     );
     let _ = write!(out, "a=ptime:{}\r\n", fmt_ptime(stream.ptime_ms));
     if let Some(gmid) = &stream.ptp_gmid {
-        let _ = write!(out, "a=ts-refclk:ptp=IEEE1588-2008:{gmid}:0\r\n");
+        let domain = stream.ptp_domain.unwrap_or(0);
+        let _ = write!(out, "a=ts-refclk:ptp=IEEE1588-2008:{gmid}:{domain}\r\n");
     }
     let _ = write!(out, "a=mediaclk:direct=0\r\n");
     if let Some(sync_time) = stream.sync_time {
@@ -279,7 +280,7 @@ mod tests {
             channels: 8,
             ptime_ms: 1.0,
             ptp_gmid: Some("00-1D-C1-FF-FE-01-02-03".into()),
-            ptp_domain: Some(0),
+            ptp_domain: Some(7),
             sync_time: Some(1234),
         }
     }
@@ -288,7 +289,8 @@ mod tests {
     fn generates_and_parses_aes67_sdp() {
         let sdp = stream().to_sdp();
         assert!(sdp.contains("a=rtpmap:97 L24/48000/8\r\n"));
-        assert!(sdp.contains("a=clock-domain:PTPv2 0\r\n"));
+        assert!(sdp.contains("a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-01-02-03:7\r\n"));
+        assert!(sdp.contains("a=clock-domain:PTPv2 7\r\n"));
         let parsed = AudioStream::from_sdp(&sdp).unwrap();
         assert_eq!(parsed, stream());
         assert_eq!(parsed.samples_per_packet(), 48);

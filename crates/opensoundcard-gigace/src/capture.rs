@@ -211,7 +211,7 @@ mod tests {
     }
 
     fn synthetic_audio_frame() -> Vec<u8> {
-        let mut frame = vec![0; 27];
+        let mut frame = vec![0; crate::decoder::FRAME_SIZE];
         frame[..6].copy_from_slice(&BROADCAST_MAC);
         frame[6..12].copy_from_slice(&SRC_MAC);
         frame[12..14].copy_from_slice(&0x04ee_u16.to_be_bytes());

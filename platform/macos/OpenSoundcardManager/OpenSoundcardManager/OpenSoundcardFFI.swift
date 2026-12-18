@@ -2,11 +2,9 @@ import Darwin
 import Foundation
 
 enum OpenSoundcardIPC {
-  static let directoryPath = "/tmp/opensoundcard-\(getuid())"
-
-  static func url(_ name: String) -> URL {
-    URL(fileURLWithPath: directoryPath, isDirectory: true).appendingPathComponent(name)
-  }
+  /// Shared with the HAL driver (`OPENSOUNDCARD_BRIDGE_DIRECTORY_PATH`).
+  static let directoryPath = "/tmp/opensoundcard"
+  private static let daemonUserName = "_coreaudiod"
 
   static func openFifo(_ name: String, flags: Int32) -> Int32 {
     guard let directory = openDirectory() else {
@@ -22,17 +20,13 @@ enum OpenSoundcardIPC {
     let valid = name.withCString {
       fstatat(directory, $0, &status, AT_SYMLINK_NOFOLLOW) == 0
     }
-    guard valid, (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO),
-      status.st_uid == getuid()
-    else {
+    guard valid, isFifo(status) else {
       return -1
     }
     let fd = name.withCString {
       openat(directory, $0, flags | O_CLOEXEC | O_NOFOLLOW)
     }
-    guard fd >= 0, fstat(fd, &status) == 0,
-      (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO), status.st_uid == getuid()
-    else {
+    guard fd >= 0, fstat(fd, &status) == 0, isFifo(status) else {
       if fd >= 0 { Darwin.close(fd) }
       return -1
     }
@@ -43,31 +37,110 @@ enum OpenSoundcardIPC {
     return fd
   }
 
-  @discardableResult
-  static func ensureDirectory() -> Bool {
-    if mkdir(directoryPath, mode_t(S_IRWXU)) != 0 && errno != EEXIST {
+  static func readStatus() -> OscStatusSnapshot? {
+    guard let directory = openDirectory(provision: false) else { return nil }
+    defer { Darwin.close(directory) }
+    let fd = openat(directory, "manager_status", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+    var file = stat()
+    let size = MemoryLayout<OscStatusSnapshot>.stride
+    // The driver atomically replaces this file every 100 ms.
+    guard fstat(fd, &file) == 0, file.st_mode & S_IFMT == S_IFREG,
+      file.st_uid == daemonUID, file.st_size == size,
+      abs(Date().timeIntervalSince1970 - Double(file.st_mtimespec.tv_sec)) < 3
+    else { return nil }
+    var snapshot = OscStatusSnapshot()
+    let bytes = withUnsafeMutableBytes(of: &snapshot) { Darwin.read(fd, $0.baseAddress, size) }
+    guard bytes == size, snapshot.struct_size == size else { return nil }
+    return snapshot
+  }
+
+  /// Atomically replaces `name` in the bridge directory. The temporary file is
+  /// created in place so it inherits the directory ACL that lets the driver read it.
+  static func writeFile(_ name: String, contents: Data) -> Bool {
+    guard let directory = openDirectory() else {
       return false
     }
-    guard let fd = openDirectory() else {
+    defer { Darwin.close(directory) }
+
+    let temporaryName = ".\(name).tmp"
+    _ = unlinkat(directory, temporaryName, 0)
+    let fd = openat(
+      directory, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+      mode_t(S_IRUSR | S_IWUSR))
+    guard fd >= 0 else {
       return false
+    }
+    let written = contents.withUnsafeBytes { buffer -> Bool in
+      var offset = 0
+      while offset < buffer.count {
+        let result = Darwin.write(fd, buffer.baseAddress! + offset, buffer.count - offset)
+        if result > 0 {
+          offset += result
+        } else if result < 0 && errno == EINTR {
+          continue
+        } else {
+          return false
+        }
+      }
+      return true
     }
     Darwin.close(fd)
+    guard written, renameat(directory, temporaryName, directory, name) == 0 else {
+      _ = unlinkat(directory, temporaryName, 0)
+      return false
+    }
     return true
   }
 
-  private static func openDirectory() -> Int32? {
+  /// FIFOs may be created by either side of the bridge.
+  private static func isFifo(_ status: stat) -> Bool {
+    (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO)
+      && (status.st_uid == getuid() || status.st_uid == daemonUID)
+  }
+
+  private static var daemonUID: uid_t? {
+    getpwnam(daemonUserName)?.pointee.pw_uid
+  }
+
+  /// Opens the bridge directory, creating it 0700 if needed, and (re)applies the
+  /// inheritable ACL that grants this user and `_coreaudiod` access to its files.
+  private static func openDirectory(provision: Bool = true) -> Int32? {
+    if provision && mkdir(directoryPath, mode_t(S_IRWXU)) != 0 && errno != EEXIST {
+      return nil
+    }
     let fd = Darwin.open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else {
       return nil
     }
     var status = stat()
     guard fstat(fd, &status) == 0, (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
-      status.st_uid == getuid(), status.st_mode & 0o777 == 0o700
+      status.st_uid == getuid(), status.st_mode & 0o077 == 0, !provision || applyACL(fd)
     else {
       Darwin.close(fd)
       return nil
     }
     return fd
+  }
+
+  private static func applyACL(_ fd: Int32) -> Bool {
+    guard let daemonUID, let user = getpwuid(getuid()) else {
+      return false
+    }
+    let permissions =
+      "read,write,append,execute,delete,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity"
+    let text = """
+      !#acl 1
+      user::\(String(cString: user.pointee.pw_name)):\(getuid()):allow,file_inherit:\(permissions)
+      user::\(daemonUserName):\(daemonUID):allow,file_inherit:\(permissions)
+
+      """
+    guard let acl = acl_from_text(text) else {
+      return false
+    }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    return acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) == 0
   }
 }
 
@@ -117,6 +190,7 @@ enum ProtocolProfile: Int32, CaseIterable, Identifiable {
   case gigaAce = 0
   case aceClassic = 1
   case aes67 = 2
+  case tunnel = 3
 
   var id: Int32 {
     rawValue
@@ -130,6 +204,8 @@ enum ProtocolProfile: Int32, CaseIterable, Identifiable {
       "ACE"
     case .aes67:
       "AES67"
+    case .tunnel:
+      "Tunnel"
     }
   }
 
@@ -141,12 +217,14 @@ enum ProtocolProfile: Int32, CaseIterable, Identifiable {
       "ACE Classic"
     case .aes67:
       "AES67"
+    case .tunnel:
+      "Tunnel"
     }
   }
 
   var sampleRate: Double {
     switch self {
-    case .gigaAce:
+    case .gigaAce, .tunnel:
       96_000
     case .aceClassic, .aes67:
       48_000
@@ -161,25 +239,25 @@ enum ProtocolProfile: Int32, CaseIterable, Identifiable {
     switch self {
     case .gigaAce:
       0
-    case .aceClassic:
-      64
-    case .aes67:
+    case .aceClassic, .aes67, .tunnel:
       64
     }
   }
 
   var supportsTransmit: Bool {
-    self == .aceClassic || self == .aes67
+    self != .gigaAce
   }
 
   var statusText: String {
     switch self {
     case .gigaAce:
-      "RX only"
+      "Work in progress · RX only"
     case .aceClassic:
       "Experimental TX/RX"
     case .aes67:
-      "Full TX/RX"
+      "TX/RX · Host clock"
+    case .tunnel:
+      "TX/RX · Tunnel v0"
     }
   }
 }
@@ -371,21 +449,7 @@ enum OpenSoundcardFFISmokeTest {
 }
 
 final class OpenSoundcardHALBridge {
-  private let controlURL = OpenSoundcardIPC.url("manager_control")
-  private let statusURL = OpenSoundcardIPC.url("manager_status")
-
-  var statusAvailable: Bool {
-    FileManager.default.fileExists(atPath: statusURL.path)
-  }
-
-  var availabilityMessage: String {
-    statusAvailable ? "HAL bridge connected" : "HAL bridge unavailable"
-  }
-
   func writeRuntimeConfig(settings: ManagerSettings, demoToneEnabled: Bool) {
-    guard OpenSoundcardIPC.ensureDirectory() else {
-      return
-    }
     let value = """
       demo_tone_enabled=\(demoToneEnabled ? 1 : 0)
       protocol_profile=\(settings.protocolProfile.rawValue)
@@ -393,27 +457,16 @@ final class OpenSoundcardHALBridge {
       channel_count=\(settings.channelCount.value)
       buffer_frames=\(settings.bufferFrames.value)
       auto_start_capture=\(settings.autoStartCapture ? 1 : 0)
+
       """
-    do {
-      try value.write(to: controlURL, atomically: true, encoding: .utf8)
-    } catch {
-      // The manager must remain usable even if the HAL bridge is not writable.
-    }
+    // The manager must remain usable even if the HAL bridge is not writable.
+    _ = OpenSoundcardIPC.writeFile("manager_control", contents: Data(value.utf8))
   }
 
   func status() -> EngineStatus? {
-    guard osc_abi_version() == OSC_ABI_VERSION, OscStatusSnapshot.hasExpectedLayout,
-      let data = try? Data(contentsOf: statusURL),
-      data.count >= MemoryLayout<OscStatusSnapshot>.stride
-    else {
+    guard osc_abi_version() == OSC_ABI_VERSION, OscStatusSnapshot.hasExpectedLayout else {
       return nil
     }
-
-    var snapshot = OscStatusSnapshot()
-    _ = withUnsafeMutableBytes(of: &snapshot) { destination in
-      data.copyBytes(to: destination)
-    }
-    guard snapshot.struct_size >= MemoryLayout<OscStatusSnapshot>.size else { return nil }
-    return snapshot.engineStatus
+    return OpenSoundcardIPC.readStatus()?.engineStatus
   }
 }

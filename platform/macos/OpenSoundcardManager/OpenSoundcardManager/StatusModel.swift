@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 final class StatusModel: ObservableObject {
   @Published private(set) var pluginInstalled = false
   @Published private(set) var deviceLoaded = false
+  @Published private(set) var bridgeConnected = false
   @Published private(set) var installState = DeviceInstallState.empty
   @Published private(set) var captureInterfaces: [CaptureInterface] = []
   @Published private(set) var selectedInterfaceID = ""
@@ -75,11 +76,11 @@ final class StatusModel: ObservableObject {
   }
 
   var ffiAvailability: String {
-    halBridge.availabilityMessage
+    bridgeConnected ? "HAL bridge connected" : "HAL bridge unavailable"
   }
 
   var ffiTone: StatusTone {
-    halBridge.statusAvailable ? .good : .warning
+    bridgeConnected ? .good : .warning
   }
 
   var pluginStatus: String {
@@ -111,7 +112,7 @@ final class StatusModel: ObservableObject {
   }
 
   var sampleRateText: String {
-    let sampleRate = status.sampleRate > 0 ? status.sampleRate : selectedProtocolProfile.sampleRate
+    let sampleRate = activeSampleRate
     return "\(Int(sampleRate / 1000)) kHz"
   }
 
@@ -140,14 +141,14 @@ final class StatusModel: ObservableObject {
   }
 
   var selectedInputChannelsText: String {
-    if selectedProtocolProfile == .aes67 {
+    if selectedProtocolProfile != .aceClassic {
       return "\(selectedChannelCount)"
     }
     return "\(selectedProtocolProfile.inputChannelCount)"
   }
 
   var selectedOutputChannelsText: String {
-    if selectedProtocolProfile == .aes67 {
+    if selectedProtocolProfile == .aes67 || selectedProtocolProfile == .tunnel {
       return "\(selectedChannelCount)"
     }
     return "\(selectedProtocolProfile.outputChannelCount)"
@@ -183,14 +184,14 @@ final class StatusModel: ObservableObject {
   }
 
   var settingsApplyStateText: String {
-    guard halBridge.statusAvailable else {
+    guard bridgeConnected else {
       return "Pending HAL connection"
     }
     return hasPendingHALSettings ? "Restart CoreAudio to apply" : "Applied"
   }
 
   var hasPendingHALSettings: Bool {
-    guard halBridge.statusAvailable else {
+    guard bridgeConnected else {
       return false
     }
     return activeProtocolProfile != selectedProtocolProfile
@@ -233,7 +234,7 @@ final class StatusModel: ObservableObject {
     case .error:
       .error
     case .stopped:
-      halBridge.statusAvailable ? .neutral : .warning
+      bridgeConnected ? .neutral : .warning
     }
   }
 
@@ -340,7 +341,8 @@ final class StatusModel: ObservableObject {
 
     let fillFrames =
       status.writeIndex >= status.readIndex ? status.writeIndex - status.readIndex : 0
-    let fill = min(Double(fillFrames) / Double(status.capacityFrames), 1.0)
+    // The HAL ring reserves four periods of the selected buffer size.
+    let fill = min(Double(fillFrames) / (4 * Double(status.capacityFrames)), 1.0)
     return fill.formatted(.percent.precision(.fractionLength(0)))
   }
 
@@ -378,6 +380,10 @@ final class StatusModel: ObservableObject {
 
   var observedAceFrameShapeText: String {
     captureSnapshot.observedAceFrameShape?.displayText ?? "Waiting"
+  }
+
+  var tunnelStatusText: String {
+    captureSnapshot.isCapturing ? captureSnapshot.tunnelStatus : captureState
   }
 
   var aes67TransmitStatusText: String {
@@ -445,6 +451,7 @@ final class StatusModel: ObservableObject {
   }
 
   var lastErrorText: String {
+    if !isRunning && hasPendingHALSettings { return "Restart CoreAudio to apply settings." }
     if let captureError = captureSnapshot.lastError {
       return captureError
     }
@@ -486,10 +493,11 @@ final class StatusModel: ObservableObject {
     }
 
     selectedProtocolProfile = profile
+    syncStageboxStatus()
     if profile == .aceClassic {
       selectedChannelCount = profile.inputChannelCount
       stageboxController.stop()
-    } else if profile == .aes67 {
+    } else if profile == .aes67 || profile == .tunnel {
       stageboxController.stop()
     }
     persistSettings()
@@ -526,12 +534,12 @@ final class StatusModel: ObservableObject {
         return
       }
 
-      if selectedInterfaceID.isEmpty, let first = interfaces.first {
-        selectInterface(first.id)
-      } else if !selectedInterfaceID.isEmpty,
-        !interfaces.contains(where: { $0.id == selectedInterfaceID })
-      {
-        selectInterface(interfaces.first?.id ?? "")
+      if !interfaces.contains(where: { $0.id == selectedInterfaceID }) {
+        let preferred = interfaces.first { interface in
+          interface.isRunning == true && interface.name.hasPrefix("en")
+            && interface.addresses.contains { !$0.contains(":") }
+        }
+        selectInterface(preferred?.id ?? interfaces.first?.id ?? "")
       }
     case .failure(let error):
       captureInterfaces = []
@@ -542,6 +550,9 @@ final class StatusModel: ObservableObject {
   }
 
   func startCapture() {
+    guard !hasPendingHALSettings else {
+      return
+    }
     guard !selectedInterfaceID.isEmpty else {
       lastProbeError = "Select a capture interface first"
       return
@@ -689,7 +700,9 @@ final class StatusModel: ObservableObject {
     refreshInstallState()
 
     captureSnapshot = captureController.snapshot
-    status = halBridge.status() ?? .empty
+    let snapshot = halBridge.status()
+    bridgeConnected = snapshot != nil
+    status = snapshot ?? .empty
     syncStageboxStatus()
 
     updateRates()
@@ -765,7 +778,7 @@ final class StatusModel: ObservableObject {
 
   private var appVersion: String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-      ?? "0.1.0"
+      ?? "0.2.0"
   }
 
   private var selectedCaptureInterface: CaptureInterface? {
@@ -779,33 +792,33 @@ final class StatusModel: ObservableObject {
   }
 
   private var activeSampleRate: Double {
-    status.sampleRate > 0 ? status.sampleRate : selectedProtocolProfile.sampleRate
+    bridgeConnected ? status.sampleRate : selectedProtocolProfile.sampleRate
   }
 
   private var activeProtocolProfile: ProtocolProfile {
-    halBridge.statusAvailable ? status.protocolProfile : selectedProtocolProfile
+    bridgeConnected ? status.protocolProfile : selectedProtocolProfile
   }
 
   private var activeChannelCount: UInt32 {
-    status.channelCount > 0 ? status.channelCount : selectedChannelCount
+    bridgeConnected ? status.channelCount : selectedChannelCount
   }
 
   private var activeInputChannelCount: UInt32 {
-    status.inputChannelCount > 0 ? status.inputChannelCount : activeChannelCount
+    bridgeConnected ? status.inputChannelCount : activeChannelCount
   }
 
   private var activeOutputChannelCount: UInt32 {
     if status.outputChannelCount > 0 {
       return status.outputChannelCount
     }
-    if activeProtocolProfile == .aes67 {
+    if activeProtocolProfile == .aes67 || activeProtocolProfile == .tunnel {
       return selectedChannelCount
     }
     return activeProtocolProfile.outputChannelCount
   }
 
   private var activeBufferFrames: UInt32 {
-    status.capacityFrames > 0 ? status.capacityFrames : selectedBufferFrames
+    bridgeConnected ? status.capacityFrames : selectedBufferFrames
   }
 
   private var captureBridgeChannelCount: UInt32 {
@@ -874,6 +887,7 @@ final class StatusModel: ObservableObject {
         "Output FIFO: \(outputBridgeStatusText)",
         "ACE TX state: \(aceTransmitStatusText)",
         "Observed ACE frame shape: \(observedAceFrameShapeText)",
+        "Tunnel: \(tunnelStatusText)",
         "AES67 TX state: \(aes67TransmitStatusText)",
         "AES67 selected stream: \(aes67SelectedStreamText)",
         "AES67 discovery source: \(aes67DiscoverySourceText)",

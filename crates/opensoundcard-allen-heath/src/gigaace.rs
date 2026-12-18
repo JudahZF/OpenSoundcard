@@ -1,13 +1,12 @@
+//! Receive one 96 kHz sample per slot from a 1 Gbit/s gigaACE link.
+
 use std::{error::Error, fmt};
 
+use ah_gigaace::frame::{Frame, FrameError};
+pub use ah_gigaace::frame::{AUDIO_SLOTS, LEN as FRAME_SIZE, LEN_WITH_FCS as FRAME_SIZE_WITH_FCS};
+pub use ah_gigaace::TYPE_OR_LEN as GIGAACE_ETHERTYPE;
+
 const BROADCAST_MAC: [u8; 6] = [0xff; 6];
-pub const GIGAACE_ETHERTYPE: u16 = 0x04ee;
-const COUNTER_OFFSET: usize = 19;
-const STREAM_TYPE_OFFSET: usize = 20;
-const AUDIO_BASE_OFFSET: usize = 24;
-const BYTES_PER_SAMPLE: usize = 3;
-const MIN_FRAME_SIZE: usize = AUDIO_BASE_OFFSET + BYTES_PER_SAMPLE;
-const PCM24_SCALE: f32 = 8_388_608.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedGigaAceFrame {
@@ -25,6 +24,7 @@ pub enum DecodeError {
     FrameTooShort { len: usize, min_len: usize },
     NonBroadcastDestination { dst_mac: [u8; 6] },
     IncorrectEthertype { ethertype: u16 },
+    InvalidWire(FrameError),
 }
 
 impl fmt::Display for DecodeError {
@@ -33,210 +33,158 @@ impl fmt::Display for DecodeError {
             Self::FrameTooShort { len, min_len } => {
                 write!(
                     f,
-                    "GigaACE frame is {len} bytes, expected at least {min_len}"
+                    "gigaACE frame is {len} bytes, expected at least {min_len}"
                 )
             }
             Self::NonBroadcastDestination { dst_mac } => {
                 write!(
                     f,
-                    "GigaACE frame destination is not broadcast: {dst_mac:02x?}"
+                    "gigaACE frame destination is not broadcast: {dst_mac:02x?}"
                 )
             }
             Self::IncorrectEthertype { ethertype } => {
-                write!(f, "unexpected GigaACE EtherType 0x{ethertype:04x}")
+                write!(f, "unexpected gigaACE length field 0x{ethertype:04x}")
             }
+            Self::InvalidWire(error) => error.fmt(f),
         }
     }
 }
 
 impl Error for DecodeError {}
 
-pub fn decode_frame(frame: &[u8], max_channels: usize) -> Result<DecodedGigaAceFrame, DecodeError> {
-    if frame.len() < MIN_FRAME_SIZE {
+/// Decode the fixed-size wire frame without allocating. The codec accepts arbitrary
+/// Ethernet headers, so apply the GX/SLink capture profile here too.
+pub fn decode_wire(frame: &[u8]) -> Result<Frame, DecodeError> {
+    if frame.len() < FRAME_SIZE {
         return Err(DecodeError::FrameTooShort {
             len: frame.len(),
-            min_len: MIN_FRAME_SIZE,
+            min_len: FRAME_SIZE,
         });
     }
-
-    let dst_mac = read_mac(&frame[..6]);
-    let src_mac = read_mac(&frame[6..12]);
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let counter = frame[COUNTER_OFFSET] & 0x1f;
-    let stream_type = frame[STREAM_TYPE_OFFSET];
-
-    if dst_mac != BROADCAST_MAC {
-        return Err(DecodeError::NonBroadcastDestination { dst_mac });
+    let decoded = Frame::decode(frame).map_err(DecodeError::InvalidWire)?;
+    if decoded.dst.0 != BROADCAST_MAC {
+        return Err(DecodeError::NonBroadcastDestination {
+            dst_mac: decoded.dst.0,
+        });
     }
-    if ethertype != GIGAACE_ETHERTYPE {
-        return Err(DecodeError::IncorrectEthertype { ethertype });
+    if decoded.type_or_len != GIGAACE_ETHERTYPE {
+        return Err(DecodeError::IncorrectEthertype {
+            ethertype: decoded.type_or_len,
+        });
     }
+    Ok(decoded)
+}
 
-    let available_audio = frame.len().saturating_sub(AUDIO_BASE_OFFSET);
-    let channel_count = (available_audio / BYTES_PER_SAMPLE).min(max_channels);
-    let mut pcm = Vec::with_capacity(channel_count);
-
-    for channel in 0..channel_count {
-        let offset = AUDIO_BASE_OFFSET + channel * BYTES_PER_SAMPLE;
-        pcm.push(pcm24_to_float(decode_pcm24(
-            &frame[offset..offset + BYTES_PER_SAMPLE],
-        )));
-    }
-
+/// Owned samples for the capture analyzer. Live audio uses the caller's output buffer.
+pub fn decode_frame(frame: &[u8], max_channels: usize) -> Result<DecodedGigaAceFrame, DecodeError> {
+    let decoded = decode_wire(frame)?;
+    let channel_count = max_channels.min(AUDIO_SLOTS);
     Ok(DecodedGigaAceFrame {
-        dst_mac,
-        src_mac,
-        ethertype,
-        counter,
-        stream_type,
+        dst_mac: decoded.dst.0,
+        src_mac: decoded.src.0,
+        ethertype: decoded.type_or_len,
+        counter: decoded.counter,
+        stream_type: decoded.tx_format.0,
         channel_count,
-        pcm,
+        pcm: decoded.audio[..channel_count]
+            .iter()
+            .map(|word| word.to_f32())
+            .collect(),
     })
-}
-
-fn read_mac(bytes: &[u8]) -> [u8; 6] {
-    let mut mac = [0; 6];
-    mac.copy_from_slice(bytes);
-    mac
-}
-
-fn decode_pcm24(packed: &[u8]) -> i32 {
-    let raw = ((packed[0] as u32) << 16) | ((packed[1] as u32) << 8) | packed[2] as u32;
-    sign_extend24(raw)
-}
-
-fn sign_extend24(sample24: u32) -> i32 {
-    let sample24 = sample24 & 0x00ff_ffff;
-    if sample24 & 0x0080_0000 != 0 {
-        (sample24 | 0xff00_0000) as i32
-    } else {
-        sample24 as i32
-    }
-}
-
-fn pcm24_to_float(sample: i32) -> f32 {
-    sample as f32 / PCM24_SCALE
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{decode_audio, ProtocolError, ProtocolProfile};
+    use ah_gigaace::{Mac, TxFormat};
 
-    const SRC_MAC: [u8; 6] = [0x00, 0x04, 0xc4, 0x0b, 0xa5, 0x28];
-
-    #[test]
-    fn decoder_parses_ethernet_and_gigaace_header_from_synthetic_frame() {
-        let frame = synthetic_frame(0x04ee, 0x3f, 0x02, &[0]);
-
-        let decoded = decode_frame(&frame, 64).expect("synthetic frame should decode");
-
-        assert_eq!(decoded.dst_mac, BROADCAST_MAC);
-        assert_eq!(decoded.src_mac, SRC_MAC);
-        assert_eq!(decoded.ethertype, 0x04ee);
-        assert_eq!(decoded.counter, 0x1f);
-        assert_eq!(decoded.stream_type, 0x02);
-        assert_eq!(decoded.channel_count, 1);
-    }
-
-    #[test]
-    fn decoder_sign_extends_pcm24_and_converts_to_float() {
-        let frame = synthetic_frame(
-            0x04ee,
+    fn synthetic_frame() -> Frame {
+        Frame::new(
+            Mac(BROADCAST_MAC),
+            Mac([2, 0, 0, 0, 0, 1]),
+            31,
+            TxFormat(2),
             0,
-            0x02,
-            &[0x000000, 0x000001, 0x7fffff, -0x800000, -1],
-        );
-
-        let decoded = decode_frame(&frame, 64).expect("synthetic frame should decode");
-
-        assert_eq!(decoded.channel_count, 5);
-        assert_eq!(decoded.pcm[0], 0.0);
-        assert_eq!(decoded.pcm[1], 1.0 / PCM24_SCALE);
-        assert_eq!(decoded.pcm[2], 8_388_607.0 / PCM24_SCALE);
-        assert_eq!(decoded.pcm[3], -1.0);
-        assert_eq!(decoded.pcm[4], -1.0 / PCM24_SCALE);
+        )
     }
 
     #[test]
-    fn decoder_extracts_at_most_requested_channels() {
-        let frame = synthetic_frame(0x04ee, 0, 0x02, &[1, 2, 3, 4]);
+    fn live_audio_decodes_signed_slots_in_wire_order_and_limits_writes() {
+        let mut frame = synthetic_frame().encode();
+        frame[24..33].copy_from_slice(&[0x80, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut out = [42.0; 4];
+        let info = decode_audio(ProtocolProfile::GigaAce, &frame, 3, &mut out).unwrap();
 
-        let decoded = decode_frame(&frame, 2).expect("synthetic frame should decode");
-
-        assert_eq!(decoded.channel_count, 2);
-        assert_eq!(decoded.pcm, vec![1.0 / PCM24_SCALE, 2.0 / PCM24_SCALE]);
-    }
-
-    #[test]
-    fn decoder_accepts_synthetic_sixty_four_channel_shape() {
-        let samples: Vec<i32> = (0..64).map(|channel| channel * 257 - 8192).collect();
-        let frame = synthetic_frame(0x04ee, 7, 0x02, &samples);
-
-        let decoded = decode_frame(&frame, 128).expect("synthetic frame should decode");
-
-        assert_eq!(frame.len(), AUDIO_BASE_OFFSET + 64 * BYTES_PER_SAMPLE);
-        assert_eq!(decoded.channel_count, 64);
-        assert_eq!(decoded.pcm.len(), 64);
-        assert_eq!(decoded.pcm[0], -8192.0 / PCM24_SCALE);
-        assert_eq!(decoded.pcm[63], (63 * 257 - 8192) as f32 / PCM24_SCALE);
-    }
-
-    #[test]
-    fn decoder_rejects_too_short_frames() {
-        let error = decode_frame(&[0; MIN_FRAME_SIZE - 1], 64).unwrap_err();
-
+        assert_eq!(info.channel_count, 3);
+        assert_eq!(info.sequence, 31);
+        assert_eq!(info.flags, 2);
+        assert_eq!(info.sample_rate, 96_000);
         assert_eq!(
-            error,
-            DecodeError::FrameTooShort {
-                len: MIN_FRAME_SIZE - 1,
-                min_len: MIN_FRAME_SIZE,
-            }
+            out,
+            [-1.0, 8_388_607.0 / 8_388_608.0, -1.0 / 8_388_608.0, 42.0]
+        );
+        assert_eq!(
+            decode_audio(ProtocolProfile::GigaAce, &frame, 5, &mut out),
+            Err(ProtocolError::OutputBufferTooSmall)
         );
     }
 
     #[test]
-    fn decoder_rejects_non_broadcast_destination() {
-        let mut frame = synthetic_frame(0x04ee, 0, 0x02, &[0]);
-        frame[0] = 0;
+    fn tail_and_fcs_are_never_audio() {
+        let mut frame = synthetic_frame();
+        frame.tail.fill(0xff);
+        let mut bytes = frame.encode_with_fcs();
+        let decoded = decode_frame(&bytes, usize::MAX).unwrap();
+        assert_eq!(decoded.pcm, vec![0.0; AUDIO_SLOTS]);
 
-        let error = decode_frame(&frame, 64).unwrap_err();
-
-        assert_eq!(
-            error,
-            DecodeError::NonBroadcastDestination {
-                dst_mac: [0x00, 0xff, 0xff, 0xff, 0xff, 0xff],
-            }
-        );
+        bytes[24] ^= 1;
+        assert!(matches!(
+            decode_wire(&bytes),
+            Err(DecodeError::InvalidWire(FrameError::Fcs { .. }))
+        ));
     }
 
     #[test]
-    fn decoder_rejects_unrelated_broadcast_ethertype() {
-        let frame = synthetic_frame(0x0806, 0, 0x02, &[0]);
-
+    fn invalid_lengths_and_counters_do_not_reach_the_audio_buffer() {
+        let mut bytes = synthetic_frame().encode();
+        let mut out = [0.5; 2];
         assert_eq!(
-            decode_frame(&frame, 64),
-            Err(DecodeError::IncorrectEthertype { ethertype: 0x0806 })
+            decode_audio(
+                ProtocolProfile::GigaAce,
+                &bytes[..FRAME_SIZE - 1],
+                2,
+                &mut out
+            ),
+            Err(ProtocolError::FrameTooShort)
         );
+        bytes.push(0);
+        assert_eq!(
+            decode_audio(ProtocolProfile::GigaAce, &bytes, 2, &mut out),
+            Err(ProtocolError::UnsupportedFrameShape)
+        );
+        bytes.pop();
+        bytes[19] = 32;
+        assert_eq!(
+            decode_audio(ProtocolProfile::GigaAce, &bytes, 2, &mut out),
+            Err(ProtocolError::UnsupportedFrameShape)
+        );
+        assert_eq!(out, [0.5; 2]);
     }
 
-    fn synthetic_frame(ethertype: u16, counter: u8, stream_type: u8, samples: &[i32]) -> Vec<u8> {
-        let mut frame = vec![0; AUDIO_BASE_OFFSET + samples.len() * BYTES_PER_SAMPLE];
-        frame[..6].copy_from_slice(&BROADCAST_MAC);
-        frame[6..12].copy_from_slice(&SRC_MAC);
-        frame[12..14].copy_from_slice(&ethertype.to_be_bytes());
-        frame[COUNTER_OFFSET] = counter;
-        frame[STREAM_TYPE_OFFSET] = stream_type;
-
-        for (channel, sample) in samples.iter().enumerate() {
-            let offset = AUDIO_BASE_OFFSET + channel * BYTES_PER_SAMPLE;
-            frame[offset..offset + BYTES_PER_SAMPLE].copy_from_slice(&encode_pcm24(*sample));
-        }
-
-        frame
-    }
-
-    fn encode_pcm24(sample: i32) -> [u8; 3] {
-        let raw = sample as u32 & 0x00ff_ffff;
-        [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8]
+    #[test]
+    fn decoder_checks_broadcast_and_length_field_independently_of_pcap() {
+        let mut frame = synthetic_frame();
+        frame.dst = Mac([0; 6]);
+        assert!(matches!(
+            decode_wire(&frame.encode()),
+            Err(DecodeError::NonBroadcastDestination { .. })
+        ));
+        frame.dst = Mac(BROADCAST_MAC);
+        frame.type_or_len = 0x00e1;
+        assert_eq!(
+            decode_wire(&frame.encode()),
+            Err(DecodeError::IncorrectEthertype { ethertype: 0x00e1 })
+        );
     }
 }
