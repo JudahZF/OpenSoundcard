@@ -175,9 +175,10 @@ final class DeviceInstallController {
     return version
   }
 
+  /// Only scripts that exist. Outside a checkout this is empty.
   private func scriptPaths(repositoryRoot: URL) -> [InstallScriptPath] {
     let scriptsURL = repositoryRoot.appendingPathComponent("platform/macos/scripts")
-    return [
+    let scripts = [
       InstallScriptPath(
         label: "Install script",
         url: scriptsURL.appendingPathComponent("install-plugin.sh")
@@ -191,6 +192,7 @@ final class DeviceInstallController {
         url: scriptsURL.appendingPathComponent("restart-coreaudiod.sh")
       ),
     ]
+    return scripts.filter { fileManager.fileExists(atPath: $0.url.path) }
   }
 
   private func isOpenSoundcardDeviceVisible() -> Bool {

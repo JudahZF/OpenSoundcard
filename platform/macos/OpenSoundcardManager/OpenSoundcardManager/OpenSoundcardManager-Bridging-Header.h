@@ -5,8 +5,8 @@
 #include "opensoundcard_ffi.h"
 
 static inline int osc_manager_set_nosigpipe(int fd) {
-#ifdef F_NOSIGPIPE
-  return fcntl(fd, F_NOSIGPIPE, 1);
+#ifdef F_SETNOSIGPIPE
+  return fcntl(fd, F_SETNOSIGPIPE, 1);
 #else
   (void)fd;
   return 0;

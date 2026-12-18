@@ -152,6 +152,7 @@ struct CaptureControllerSnapshot {
   }
 
   var state: State = .stopped
+  var runID: UUID?
   var interfaceName: String?
   var packetCount: UInt64 = 0
   var decodedFrameCount: UInt64 = 0
@@ -402,17 +403,16 @@ final class CaptureController: @unchecked Sendable {
     ) {
       packetCount += 1
       if decode.samples != nil { decodedFrameCount += 1 }
-      if let error = decode.error, error != .ok {
-        lastDecodeError = error.displayName
-        if error == .nonBroadcastDestination { nonBroadcastPacketCount += 1 }
-        if error == .unsupportedFrameShape { unsupportedFrameShapeCount += 1 }
-      }
       if observedAceFrameShape == nil { observedAceFrameShape = frameShape }
       if let response = CaptureController.consoleResponse(from: data) {
         consoleResponseCount += 1
         lastConsoleMAC = response.mac
         allenHeathOUIDetected = response.allenHeathOUI
         lastConsoleResponseDate = Date()
+      } else if let error = decode.error, error != .ok {
+        lastDecodeError = error.displayName
+        if error == .nonBroadcastDestination { nonBroadcastPacketCount += 1 }
+        if error == .unsupportedFrameShape { unsupportedFrameShapeCount += 1 }
       }
     }
 
@@ -484,7 +484,8 @@ final class CaptureController: @unchecked Sendable {
     sourceIpAddress: String?,
     sourceMacAddress: String?
   ) {
-    queue.async {
+    // Synchronous so the caller sees `.starting` before its next snapshot read.
+    queue.sync {
       guard !self.current.isCapturing else {
         return
       }
@@ -496,6 +497,7 @@ final class CaptureController: @unchecked Sendable {
       self.cancelledRunIDs.remove(runID)
       self.current = CaptureControllerSnapshot(
         state: .starting,
+        runID: runID,
         interfaceName: interfaceName,
         startedAt: Date(),
         channelCount: UInt32(channelCount),
@@ -549,7 +551,8 @@ final class CaptureController: @unchecked Sendable {
         return
       case .gigaAce:
         // 0x04ee is a length field. "ether proto" would match an LLC byte.
-        filter = "ether broadcast and ether[12:2] = 0x04ee"
+        // Console replies to a probe are unicast to the GX4816 source MAC.
+        filter = "ether[12:2] = 0x04ee and (ether broadcast or ether dst 00:04:c4:06:cf:e8)"
       case .aceClassic:
         filter = "ether broadcast"
       case .aes67:
@@ -651,12 +654,6 @@ final class CaptureController: @unchecked Sendable {
                 break captureLoop
               }
             }
-            let now = DispatchTime.now().uptimeNanoseconds
-            if now &- lastPublish >= 100_000_000 {
-              worker.updateAes67Control(aes67Control)
-              publishWorkerSnapshot(worker, runID: runID)
-              lastPublish = now
-            }
           case .timeout:
             if let aes67Control {
               worker.drainAes67(
@@ -668,6 +665,12 @@ final class CaptureController: @unchecked Sendable {
             }
           case .finished:
             break captureLoop
+          }
+          let now = DispatchTime.now().uptimeNanoseconds
+          if now &- lastPublish >= 100_000_000 {
+            worker.updateAes67Control(aes67Control)
+            publishWorkerSnapshot(worker, runID: runID)
+            lastPublish = now
           }
         }
         worker.updateAes67Control(aes67Control)
@@ -1399,6 +1402,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
       fail(runID, error: Aes67TransmitError.invalidControlHandle)
       return
     }
+    var worker = Aes67TransmitSnapshot(state: .announcing)
     do {
       let pcapLibrary = try PcapLibrary.shared
       let pcap = try pcapLibrary.openLive(interfaceName: interfaceName)
@@ -1412,7 +1416,6 @@ private final class Aes67TransmitController: @unchecked Sendable {
         frames: samplesPerPacket, sampleRate: Double(layout.rate.rawValue))
       var lastPublish = DispatchTime.now().uptimeNanoseconds
       var packetsUntilCancellationCheck = 0
-      var worker = Aes67TransmitSnapshot(state: .announcing)
       var pcm = [Float32](repeating: 0, count: channelCount * samplesPerPacket)
       var outFrame = [UInt8](repeating: 0, count: mtu * Int(layout.streams))
 
@@ -1442,10 +1445,10 @@ private final class Aes67TransmitController: @unchecked Sendable {
             try pcapLibrary.inject(
               handle: pcap, bytes: UnsafeRawBufferPointer(rebasing: bytes[start..<(start + length)])
             )
+            worker.state = .transmitting
+            worker.packetCount += 1
           }
         }
-        worker.state = .transmitting
-        worker.packetCount += UInt64(layout.streams)
         let now = DispatchTime.now().uptimeNanoseconds
         if now &- lastPublish >= 100_000_000 {
           publish(worker, runID: runID)
@@ -1457,6 +1460,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
       publish(worker, runID: runID)
       finish(runID)
     } catch {
+      publish(worker, runID: runID)
       fail(runID, error: error)
     }
   }
@@ -1597,11 +1601,26 @@ private final class PCMBridge {
       var scratch = [Float32](repeating: 0, count: channels * 256)
       while !Thread.current.isCancelled {
         let fd = OpenSoundcardIPC.openFifo(name, flags: flags)
+        // Capture PCM is only useful to a reader. Drop it while none is open,
+        // and drop any backlog before the first write to a new reader.
+        if capture {
+          scratch.withUnsafeMutableBufferPointer { buffer in
+            // Eight reads of 256 frames cover the 2048-frame ring.
+            for _ in 0..<8 {
+              let count = min(queued, 256)
+              guard count > 0 else { break }
+              _ = osc_engine_read_interleaved(engine, buffer.baseAddress, count)
+            }
+          }
+        }
         guard fd >= 0 else {
           usleep(10_000)
           continue
         }
-        lock.withLock { connected = true }
+        // A write-only open succeeds only with a reader. A read-only open
+        // succeeds without a writer, so playback waits for the first read.
+        var peerPresent = capture
+        lock.withLock { connected = peerPresent }
         scratch.withUnsafeMutableBytes { bytes in
           guard let base = bytes.baseAddress else { return }
           let floats = base.assumingMemoryBound(to: Float32.self)
@@ -1623,6 +1642,15 @@ private final class PCMBridge {
               capture
               ? Darwin.write(fd, base.advanced(by: offset), pending)
               : Darwin.read(fd, base.advanced(by: pending), bytes.count - pending)
+            let error = n < 0 ? errno : 0
+            // Read returns 0 with no writer and EAGAIN with an idle writer.
+            if !capture && error != EINTR {
+              let writer = n > 0 || error == EAGAIN || error == EWOULDBLOCK
+              if writer != peerPresent {
+                peerPresent = writer
+                lock.withLock { connected = writer }
+              }
+            }
             if n > 0 {
               if capture {
                 offset += n
@@ -1640,9 +1668,9 @@ private final class PCMBridge {
               // A new HAL writer always starts on a frame boundary.
               pending = 0
               usleep(500)
-            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+            } else if error == EAGAIN || error == EWOULDBLOCK {
               _ = Darwin.poll(&pipe, 1, 5)
-            } else if errno != EINTR {
+            } else if error != EINTR {
               break
             }
           }

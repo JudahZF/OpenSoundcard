@@ -38,7 +38,8 @@ final class StageboxIdentityController: @unchecked Sendable {
 
   func start(interfaceName: String, variant: StageboxIdentityVariant, duration: TimeInterval) {
     let boundedDuration = min(max(duration, 1), 30)
-    queue.async {
+    // Synchronous so the caller sees `.starting` before its next snapshot read.
+    queue.sync {
       guard !self.current.state.isActive else {
         return
       }
@@ -46,13 +47,12 @@ final class StageboxIdentityController: @unchecked Sendable {
       let runID = UUID()
       self.activeRunID = runID
       self.cancelledRunIDs.remove(runID)
-      let now = Date()
+      // `endsAt` is set when the send window opens.
       self.current = StageboxProbeSnapshot(
         state: .starting,
         variant: variant,
         interfaceName: interfaceName,
-        startedAt: now,
-        endsAt: now.addingTimeInterval(boundedDuration)
+        startedAt: Date()
       )
 
       self.workers.enter()
@@ -69,19 +69,23 @@ final class StageboxIdentityController: @unchecked Sendable {
   }
 
   func stop() {
-    queue.async {
-      guard let runID = self.activeRunID, self.current.state.isActive else {
-        return
-      }
-
-      self.cancelledRunIDs.insert(runID)
-      self.current.state = .stopping
-    }
+    queue.async { self.cancelActiveRun() }
   }
 
+  /// The synchronous cancel runs after any queued start, so that start has
+  /// entered `workers` before the wait.
   func stopAndJoin() {
-    stop()
+    queue.sync { cancelActiveRun() }
     workers.wait()
+  }
+
+  private func cancelActiveRun() {
+    guard let runID = activeRunID, current.state.isActive else {
+      return
+    }
+
+    cancelledRunIDs.insert(runID)
+    current.state = .stopping
   }
 
   private func transmitLoop(
@@ -93,13 +97,13 @@ final class StageboxIdentityController: @unchecked Sendable {
     do {
       let frame = try Self.identityFrame(for: variant)
       let pcap = try PcapLibrary.shared.openLive(interfaceName: interfaceName)
+      // The countdown and the send loop share this deadline.
       let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(duration * 1_000_000_000)
+      setRunTransmitting(runID, endsAt: Date().addingTimeInterval(duration))
       var pacer = MonotonicPacketPacer(packetsPerSecond: variant.packetRate)
       var transmittedFrames: UInt64 = 0
       var packetsUntilCancellationCheck = 0
       var lastPublish = DispatchTime.now().uptimeNanoseconds
-
-      setRunTransmitting(runID)
 
       do {
         while DispatchTime.now().uptimeNanoseconds < deadline {
@@ -137,13 +141,14 @@ final class StageboxIdentityController: @unchecked Sendable {
     }
   }
 
-  private func setRunTransmitting(_ runID: UUID) {
+  private func setRunTransmitting(_ runID: UUID, endsAt: Date) {
     queue.async {
       guard self.activeRunID == runID, !self.cancelledRunIDs.contains(runID) else {
         return
       }
 
       self.current.state = .transmitting
+      self.current.endsAt = endsAt
     }
   }
 

@@ -3,6 +3,7 @@ import Foundation
 struct StageboxStatusModel {
   enum ProbeState: Equatable {
     case disabled
+    case waitingForCapture
     case probing
     case stopping
     case responding
@@ -13,6 +14,8 @@ struct StageboxStatusModel {
       switch self {
       case .disabled:
         "Disabled"
+      case .waitingForCapture:
+        "Waiting for capture"
       case .probing:
         "Probing"
       case .stopping:

@@ -93,6 +93,9 @@ private struct DeviceSection: View {
         StatusRow(label: "Restart Suggestion", value: restartSuggestion)
       }
       DisclosureGroup("Installation scripts") {
+        if statusModel.installScriptPaths.isEmpty {
+          StatusRow(label: "Scripts", value: "No checkout found")
+        }
         ForEach(statusModel.installScriptPaths) { scriptPath in
           StatusRow(label: scriptPath.label, value: scriptPath.url.path)
         }
@@ -203,6 +206,11 @@ private struct SettingsSection: View {
         StatusRow(label: "Active Latency", value: statusModel.activeLatencyText)
       }
       StatusRow(label: "Settings", value: statusModel.settingsApplyStateText)
+      if statusModel.halSettingsWriteFailed {
+        Button("Retry Write") {
+          statusModel.publishRuntimeConfig()
+        }
+      }
     }
   }
 }
@@ -323,7 +331,7 @@ private struct StageboxSection: View {
       ) {
         statusModel.stageboxProbe()
       }
-      .disabled(statusModel.isStageboxProbeDisabled)
+      .disabled(statusModel.isStageboxProbeButtonDisabled)
       StatusRow(label: "Identification", value: statusModel.stageboxIdentification)
       StatusRow(label: "Active variant", value: statusModel.activeVariant)
       StatusRow(label: "Probe remaining", value: statusModel.probeRemainingText)

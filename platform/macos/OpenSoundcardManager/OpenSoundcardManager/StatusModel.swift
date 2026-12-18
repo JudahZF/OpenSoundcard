@@ -29,6 +29,7 @@ final class StatusModel: ObservableObject {
   @Published private var preferredChannelCount: UInt32 = 64
   @Published private(set) var selectedBufferFrames: UInt32 = 256
   @Published private(set) var autoStartCapture = false
+  @Published private(set) var halSettingsWriteFailed = false
   @Published var abletonValidationNotes = ""
   @Published var selectedStageboxVariantID: UInt8 = 1
   @Published var probeDurationSeconds: Double = 10
@@ -39,7 +40,18 @@ final class StatusModel: ObservableObject {
   private let stageboxController = StageboxIdentityController()
   private var captureSnapshot = CaptureControllerSnapshot()
   private var stageboxStatus = StageboxStatusModel()
+  /// A probe waits here until capture runs on its interface.
+  @Published private var pendingProbe: ProbeRequest?
+  private var probeRequestError: String?
+  /// Capture run and response count when the current probe started.
+  private var probeBaseline: (runID: UUID?, count: UInt64)?
   nonisolated(unsafe) private var pollTimer: Timer?
+
+  private struct ProbeRequest {
+    let interfaceName: String
+    let variant: StageboxIdentityVariant
+    let duration: TimeInterval
+  }
 
   init() {
     let settings = ManagerSettings.load()
@@ -185,6 +197,9 @@ final class StatusModel: ObservableObject {
   }
 
   var settingsApplyStateText: String {
+    if halSettingsWriteFailed {
+      return "Write failed"
+    }
     guard bridgeConnected else {
       return "Pending HAL connection"
     }
@@ -284,20 +299,29 @@ final class StatusModel: ObservableObject {
     case .starting, .transmitting:
       "Stop Stagebox Probe"
     case .idle, .finished, .error:
-      "Start Stagebox Probe"
+      pendingProbe != nil ? "Stop Stagebox Probe" : "Start Stagebox Probe"
     }
   }
 
   var stageboxProbeSystemImage: String {
-    stageboxController.snapshot.state.isActive ? "stop.fill" : "dot.radiowaves.left.and.right"
+    isProbeActive ? "stop.fill" : "dot.radiowaves.left.and.right"
   }
 
   var isInterfaceSelectionDisabled: Bool {
-    isRunning || stageboxController.snapshot.state.isActive
+    isRunning || isProbeActive
   }
 
   var isStageboxProbeDisabled: Bool {
     selectedProtocolProfile != .gigaAce
+  }
+
+  /// Pending HAL settings block new probes. Stop stays available.
+  var isStageboxProbeButtonDisabled: Bool {
+    isStageboxProbeDisabled || (hasPendingHALSettings && !isProbeActive)
+  }
+
+  private var isProbeActive: Bool {
+    pendingProbe != nil || stageboxController.snapshot.state.isActive
   }
 
   var selectedInterfaceDisplayName: String {
@@ -473,6 +497,7 @@ final class StatusModel: ObservableObject {
   }
 
   var lastErrorText: String {
+    if halSettingsWriteFailed { return "Could not write HAL settings." }
     if !isRunning && hasPendingHALSettings { return "Restart CoreAudio to apply settings." }
     if let captureError = captureSnapshot.lastError {
       return captureError
@@ -509,7 +534,7 @@ final class StatusModel: ObservableObject {
       return
     }
 
-    if stageboxController.snapshot.state.isActive {
+    if isProbeActive {
       lastProbeError = "Stop stagebox probe before changing protocol"
       return
     }
@@ -607,48 +632,43 @@ final class StatusModel: ObservableObject {
       return
     }
 
-    if stageboxController.snapshot.state.isActive {
+    if isProbeActive {
+      pendingProbe = nil
       stageboxController.stop()
       poll()
       return
     }
 
-    guard !selectedInterfaceID.isEmpty else {
-      lastProbeError = "Select a capture interface first"
-      stageboxIdentification = "Error"
-      return
-    }
-
-    if !isRunning {
-      startCapture()
-    } else if captureSnapshot.interfaceName != selectedInterfaceID {
-      lastProbeError =
+    probeRequestError = nil
+    captureSnapshot = captureController.snapshot
+    if hasPendingHALSettings {
+      probeRequestError = "Restart CoreAudio to apply settings."
+    } else if selectedInterfaceID.isEmpty {
+      probeRequestError = "Select a capture interface first"
+    } else if isRunning, captureSnapshot.interfaceName != selectedInterfaceID {
+      probeRequestError =
         "Capture is active on \(captureSnapshot.interfaceName ?? "another interface")"
-      stageboxIdentification = "Error"
-      return
+    } else if captureSnapshot.state == .stopping {
+      probeRequestError = "Capture is stopping. Try again when it stops."
+    } else {
+      // `poll()` starts the probe once capture runs on this interface.
+      pendingProbe = ProbeRequest(
+        interfaceName: selectedInterfaceID,
+        variant: selectedStageboxVariant,
+        duration: probeDurationSeconds
+      )
+      if !isRunning {
+        startCapture()
+      }
     }
-
-    let variant = selectedStageboxVariant
-    stageboxStatus = StageboxStatusModel(
-      state: .probing,
-      activeVariant: variant,
-      lastError: nil,
-      probeEndsAt: Date().addingTimeInterval(probeDurationSeconds)
-    )
-    safetyWarning = StageboxStatusModel.safetyWarning
-    stageboxController.start(
-      interfaceName: selectedInterfaceID,
-      variant: variant,
-      duration: probeDurationSeconds
-    )
     poll()
   }
 
   func showInstallInstructions() {
-    let scriptURL =
-      installState.scriptPath(for: "Install script")
-      ?? repositoryRoot()
-      .appendingPathComponent("platform/macos/scripts/install-plugin.sh")
+    guard let scriptURL = installState.scriptPath(for: "Install script") else {
+      safetyWarning = "No checkout found. Run install-plugin.sh from a trusted checkout."
+      return
+    }
     safetyWarning = "Run install-plugin.sh from a trusted checkout, then restart CoreAudio."
     NSWorkspace.shared.activateFileViewerSelecting([scriptURL])
   }
@@ -726,6 +746,7 @@ final class StatusModel: ObservableObject {
     let snapshot = halBridge.status()
     bridgeConnected = snapshot != nil
     status = snapshot ?? .empty
+    reconcileProbeWithCapture()
     syncStageboxStatus()
 
     updateRates()
@@ -736,42 +757,81 @@ final class StatusModel: ObservableObject {
     decodedFramesPerSecond = captureSnapshot.decodedFramesPerSecond
   }
 
+  /// Probe frames go out only while capture runs and counts the replies.
+  private func reconcileProbeWithCapture() {
+    let captureFailure = captureSnapshot.lastError.map { "Capture failed: \($0)" }
+    if let request = pendingProbe {
+      switch captureSnapshot.state {
+      case .starting:
+        return
+      case .capturing where captureSnapshot.interfaceName == request.interfaceName:
+        pendingProbe = nil
+        probeBaseline = (captureSnapshot.runID, captureSnapshot.consoleResponseCount)
+        stageboxController.start(
+          interfaceName: request.interfaceName,
+          variant: request.variant,
+          duration: request.duration
+        )
+      default:
+        pendingProbe = nil
+        probeRequestError = captureFailure ?? "Capture stopped before the probe started"
+      }
+      return
+    }
+
+    let probeState = stageboxController.snapshot.state
+    if probeState == .starting || probeState == .transmitting,
+      captureSnapshot.state != .capturing
+    {
+      stageboxController.stop()
+      probeRequestError = captureFailure ?? "Capture stopped during the probe"
+    }
+  }
+
+  /// Derived from the current capture and probe snapshots on every poll.
   private func syncStageboxStatus() {
     let probe = stageboxController.snapshot
-    var next = stageboxStatus
+    var next = StageboxStatusModel()
     next.responseCount = captureSnapshot.consoleResponseCount
     next.lastConsoleMAC = captureSnapshot.lastConsoleMAC
     next.allenHeathOUIDetected = captureSnapshot.allenHeathOUIDetected
     next.lastResponseDate = captureSnapshot.lastConsoleResponseDate
     next.transmittedFrames = probe.transmittedFrames
+    next.activeVariant = pendingProbe?.variant ?? probe.variant ?? selectedStageboxVariant
 
-    if let variant = probe.variant {
-      next.activeVariant = variant
-    } else if next.activeVariant == nil {
-      next.activeVariant = selectedStageboxVariant
+    // Only replies seen by the same capture run since the probe started count.
+    var probeResponses: UInt64 = 0
+    if let probeBaseline, probeBaseline.runID == captureSnapshot.runID,
+      captureSnapshot.consoleResponseCount > probeBaseline.count
+    {
+      probeResponses = captureSnapshot.consoleResponseCount - probeBaseline.count
     }
 
-    switch probe.state {
-    case .idle:
-      next.state = next.responseCount > 0 ? .responding : .disabled
-      next.probeEndsAt = nil
-    case .starting, .transmitting:
-      next.state = .probing
-      next.probeEndsAt = probe.endsAt
-    case .stopping:
-      next.state = .stopping
-      next.probeEndsAt = probe.endsAt
-    case .finished:
-      next.state = next.responseCount > 0 ? .responding : .noResponse
-      next.probeEndsAt = nil
-    case .error(let message):
-      next.state = .error(message)
+    if pendingProbe != nil {
+      next.state = .waitingForCapture
+    } else if let probeRequestError {
+      next.state = .error(probeRequestError)
+    } else {
+      switch probe.state {
+      case .idle:
+        next.state = next.responseCount > 0 ? .responding : .disabled
+      case .starting, .transmitting:
+        next.state = .probing
+        next.probeEndsAt = probe.endsAt
+      case .stopping:
+        next.state = .stopping
+        next.probeEndsAt = probe.endsAt
+      case .finished:
+        next.state = probeResponses > 0 ? .responding : .noResponse
+      case .error(let message):
+        next.state = .error(message)
+      }
+    }
+
+    if case .error(let message) = next.state {
       next.lastError = message
-      next.probeEndsAt = nil
-    }
-
-    if let captureError = captureSnapshot.lastError {
-      next.lastError = captureError
+    } else {
+      next.lastError = captureSnapshot.lastError
     }
 
     stageboxStatus = next
@@ -865,11 +925,13 @@ final class StatusModel: ObservableObject {
     publishRuntimeConfig()
   }
 
-  private func publishRuntimeConfig() {
+  /// Also the retry action after a failed write.
+  func publishRuntimeConfig() {
     // Keep the user's channel preference when a higher rate needs smaller packets.
     var applied = currentSettings
     applied.channelCount = ChannelCountSetting(value: selectedChannelCount)
-    halBridge.writeRuntimeConfig(settings: applied, demoToneEnabled: demoToneEnabled)
+    halSettingsWriteFailed = !halBridge.writeRuntimeConfig(
+      settings: applied, demoToneEnabled: demoToneEnabled)
   }
 
   private var selectedInterfaceDiagnosticsText: String {

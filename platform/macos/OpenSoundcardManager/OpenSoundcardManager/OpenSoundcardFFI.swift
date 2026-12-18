@@ -47,9 +47,10 @@ enum OpenSoundcardIPC {
     let size = MemoryLayout<OscStatusSnapshot>.stride
     // The driver atomically replaces this file every 100 ms.
     guard fstat(fd, &file) == 0, file.st_mode & S_IFMT == S_IFREG,
-      file.st_uid == daemonUID, file.st_size == size,
-      abs(Date().timeIntervalSince1970 - Double(file.st_mtimespec.tv_sec)) < 3
+      file.st_uid == daemonUID, file.st_size == size
     else { return nil }
+    let modified = Double(file.st_mtimespec.tv_sec) + Double(file.st_mtimespec.tv_nsec) / 1e9
+    guard abs(Date().timeIntervalSince1970 - modified) < 3 else { return nil }
     var snapshot = OscStatusSnapshot()
     let bytes = withUnsafeMutableBytes(of: &snapshot) { Darwin.read(fd, $0.baseAddress, size) }
     guard bytes == size, snapshot.struct_size == size else { return nil }
@@ -412,7 +413,8 @@ enum OpenSoundcardFFISmokeTest {
 }
 
 final class OpenSoundcardHALBridge {
-  func writeRuntimeConfig(settings: ManagerSettings, demoToneEnabled: Bool) {
+  /// Returns false when the driver would keep reading the previous file.
+  func writeRuntimeConfig(settings: ManagerSettings, demoToneEnabled: Bool) -> Bool {
     let value = """
       demo_tone_enabled=\(demoToneEnabled ? 1 : 0)
       protocol_profile=\(settings.protocolProfile.rawValue)
@@ -422,8 +424,7 @@ final class OpenSoundcardHALBridge {
       auto_start_capture=\(settings.autoStartCapture ? 1 : 0)
 
       """
-    // The manager must remain usable even if the HAL bridge is not writable.
-    _ = OpenSoundcardIPC.writeFile("manager_control", contents: Data(value.utf8))
+    return OpenSoundcardIPC.writeFile("manager_control", contents: Data(value.utf8))
   }
 
   func status() -> EngineStatus? {

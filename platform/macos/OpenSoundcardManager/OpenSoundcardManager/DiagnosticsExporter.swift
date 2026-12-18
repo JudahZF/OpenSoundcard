@@ -80,21 +80,22 @@ enum DiagnosticsExporter {
 
     do {
       try process.run()
-      process.waitUntilExit()
     } catch {
       return ["Unable to collect unified log lines: \(error.localizedDescription)"]
     }
 
-    let output =
-      String(
-        data: outputPipe.fileHandleForReading.readDataToEndOfFile(),
-        encoding: .utf8
-      ) ?? ""
-    let errorOutput =
-      String(
-        data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
-        encoding: .utf8
-      ) ?? ""
+    // Drain both pipes while the child runs. A full pipe would block it.
+    nonisolated(unsafe) var errorData = Data()
+    let errorRead = DispatchGroup()
+    DispatchQueue.global(qos: .utility).async(group: errorRead) {
+      errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+    }
+    let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
+    errorRead.wait()
+    process.waitUntilExit()
+
+    let output = String(data: outputData, encoding: .utf8) ?? ""
+    let errorOutput = String(data: errorData, encoding: .utf8) ?? ""
 
     guard process.terminationStatus == 0 else {
       let message = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
