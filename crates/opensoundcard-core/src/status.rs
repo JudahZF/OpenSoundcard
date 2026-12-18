@@ -30,6 +30,10 @@ pub struct OscStatusSnapshot {
     pub sample_rate: f64,
     pub channel_count: u32,
     pub capacity_frames: u32,
+    /// The two indices are sampled one after the other while audio runs, so
+    /// the pair is approximate. Only the index that the calling thread owns
+    /// is exact. `read_index` is raised when needed so that the pair never
+    /// spans more than `capacity_frames`.
     pub read_index: u64,
     pub write_index: u64,
     pub packet_count: u64,

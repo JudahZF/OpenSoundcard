@@ -256,6 +256,12 @@ typedef struct OscStatusSnapshot {
   double sample_rate;
   uint32_t channel_count;
   uint32_t capacity_frames;
+  /**
+   * The two indices are sampled one after the other while audio runs, so
+   * the pair is approximate. Only the index that the calling thread owns
+   * is exact. `read_index` is raised when needed so that the pair never
+   * spans more than `capacity_frames`.
+   */
   uint64_t read_index;
   uint64_t write_index;
   uint64_t packet_count;
