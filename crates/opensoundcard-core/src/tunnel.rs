@@ -1,16 +1,17 @@
 //! Tunnel owns the sockets, discovery, PTP and routing. Only the manager
 //! thread accesses the HAL pipes. The network thread moves whole PCM frames.
 use std::ffi::{c_char, CStr};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::slice;
+use std::time::{Duration, Instant};
+use std::{ptr, slice, thread};
 
 use rtrb::{Consumer, Producer, RingBuffer};
-use tunnel_device::{Adoption, Device, DeviceConfig};
+use tunnel_device::{Adoption, Device, DeviceConfig, DeviceError};
 use tunnel_host::audio::{from_f32, to_f32, AudioApp, Block, MAX_FRAMES};
-use tunnel_host::net::Interfaces;
+use tunnel_host::net::{Interfaces, NetError};
 use tunnel_types::{EndpointDecl, EndpointId, EndpointKind, Interface, SampleRate};
 use uuid::Uuid;
 
@@ -86,8 +87,13 @@ fn endpoint(
             io::Error::new(io::ErrorKind::InvalidData, "Invalid Tunnel endpoint ID")
         })?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Publish only a complete ID. A short file would block every start.
             let bytes = Uuid::now_v7().into_bytes();
-            fs::write(path, bytes)?;
+            let partial = dir.join(format!("{label}.uuid.partial"));
+            let mut file = File::create(&partial)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(partial, path)?;
             bytes
         }
         Err(error) => return Err(error),
@@ -137,8 +143,20 @@ fn start(
         endpoint(dir, EndpointKind::Source, "Playback", channels)?,
         endpoint(dir, EndpointKind::Sink, "Capture", channels)?,
     ];
-    let (network, audio) = audio_pair(usize::from(channels));
-    let device = Device::start(config, dir, Box::new(network))?;
+    // A stopped device's socket readers close up to 200 ms after shutdown.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (device, audio) = loop {
+        let (network, audio) = audio_pair(usize::from(channels));
+        match Device::start(config.clone(), dir, Box::new(network)) {
+            Ok(device) => break (device, audio),
+            Err(DeviceError::Net(NetError::Bind { source, .. }))
+                if source.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     Ok(OscTunnel {
         device,
         audio,
@@ -213,11 +231,17 @@ pub unsafe extern "C" fn osc_tunnel_transfer(
             .push_entire_slice(unsafe { slice::from_raw_parts(pcm, samples) })
             .is_ok()
     } else {
-        session
-            .audio
-            .capture
-            .pop_entire_slice(unsafe { slice::from_raw_parts_mut(pcm, samples) })
-            .is_ok()
+        // Copy through the raw pointer. C may pass uninitialized storage.
+        let Ok(chunk) = session.audio.capture.read_chunk(samples) else {
+            return false;
+        };
+        let (first, second) = chunk.as_slices();
+        unsafe {
+            ptr::copy_nonoverlapping(first.as_ptr(), pcm, first.len());
+            ptr::copy_nonoverlapping(second.as_ptr(), pcm.add(first.len()), second.len());
+        }
+        chunk.commit_all();
+        true
     }
 }
 

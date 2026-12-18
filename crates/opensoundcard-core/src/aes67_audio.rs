@@ -4,10 +4,14 @@ use opensoundcard_aes67::control::{
     decode_packet, encode_packet, Control, ControlConfig, ControlError, PacketInfo, StreamConfig,
 };
 use opensoundcard_aes67::{control::MAX_LANES, MAX_CHANNELS};
+use std::mem::MaybeUninit;
 
 const DELAY_NS: u64 = 4_000_000;
 const SLOTS: usize = 64; // 8 ms at 125 us per packet
+/// Largest TX packet and `osc_aes67_encode_block` input, in frames.
 pub const OSC_AES67_MAX_PACKET_FRAMES: usize = 96;
+/// Largest RX packet and `osc_aes67_playout` block: 4 ms at 96 kHz.
+pub const OSC_AES67_MAX_RX_PACKET_FRAMES: usize = 384;
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
@@ -31,7 +35,12 @@ impl Session {
     pub fn new(config: ControlConfig) -> Option<Self> {
         let channels = usize::from(config.channel_count);
         let width = usize::from(config.tx_stream.channel_count);
-        if width == 0 || !channels.is_multiple_of(width) || !matches!(channels / width, 1 | 2 | 4) {
+        if width == 0
+            || !channels.is_multiple_of(width)
+            || !matches!(channels / width, 1 | 2 | 4)
+            || !(1..=OSC_AES67_MAX_PACKET_FRAMES)
+                .contains(&usize::from(config.tx_stream.samples_per_packet))
+        {
             return None;
         }
         let control = Control::new(config);
@@ -43,7 +52,7 @@ impl Session {
             control,
             tx,
             refresh_in: 0,
-            scratch: vec![0.0; OSC_AES67_MAX_PACKET_FRAMES * usize::from(MAX_CHANNELS)],
+            scratch: vec![0.0; OSC_AES67_MAX_RX_PACKET_FRAMES * usize::from(MAX_CHANNELS)],
             rx: Playout::new(channels, channels / width),
         })
     }
@@ -52,7 +61,7 @@ impl Session {
     pub fn encode(&mut self, input: &[f32], out: &mut [u8]) -> Result<usize, ControlError> {
         let frames = usize::from(self.tx[0].samples_per_packet);
         let width = usize::from(self.tx[0].channel_count);
-        if frames > OSC_AES67_MAX_PACKET_FRAMES || input.len() != frames * self.rx.channels {
+        if input.len() != frames * self.rx.channels {
             return Err(ControlError::Unsupported);
         }
         // Discovery can move a conflicting group. Keep sequence and time continuous.
@@ -103,8 +112,18 @@ impl Session {
         self.rx.push(lane, info, &self.scratch, now)
     }
 
-    pub fn read(&mut self, now: u64, out: &mut [f32]) -> (usize, OscAes67PlayoutStats) {
-        (self.rx.pop(now, out), self.rx.stats)
+    pub fn read(
+        &mut self,
+        now: u64,
+        out: &mut [MaybeUninit<f32>],
+    ) -> (usize, OscAes67PlayoutStats) {
+        // A single narrow flow can feed a multi-lane session.
+        let selected = self
+            .control
+            .selected_lanes()
+            .len()
+            .clamp(1, self.rx.streams);
+        (self.rx.pop(now, out, selected), self.rx.stats)
     }
 }
 
@@ -124,6 +143,7 @@ struct Playout {
     next_time: u64,
     next_timestamp: u32,
     head: usize,
+    late_run: usize,
     received: [u8; SLOTS],
     pcm: Vec<f32>,
     stats: OscAes67PlayoutStats,
@@ -140,6 +160,7 @@ impl Playout {
             next_time: 0,
             next_timestamp: 0,
             head: 0,
+            late_run: 0,
             received: [0; SLOTS],
             pcm: Vec::new(),
             stats: OscAes67PlayoutStats::default(),
@@ -156,16 +177,22 @@ impl Playout {
         let frames = usize::from(info.frame_count);
         let width = usize::from(info.channel_count);
         if lane >= self.streams
-            || !(1..=OSC_AES67_MAX_PACKET_FRAMES).contains(&frames)
+            || !(1..=OSC_AES67_MAX_RX_PACKET_FRAMES).contains(&frames)
             || (self.streams > 1 && width * self.streams > self.channels)
         {
             return Err(ControlError::Unsupported);
         }
         let timestamp = info.timestamp;
         let mut delta = timestamp.wrapping_sub(self.next_timestamp) as i32;
-        let changed =
-            self.sources[lane].is_some_and(|s| s.ssrc != info.ssrc || s.ip != info.src_ip);
-        if frames != self.frames || changed || delta.unsigned_abs() as usize >= SLOTS * frames {
+        // One block has one source IP. A lane without a source must not join
+        // a block from another sender.
+        let changed = self.sources.iter().enumerate().any(|(index, source)| {
+            source.is_some_and(|s| s.ip != info.src_ip || (index == lane && s.ssrc != info.ssrc))
+        });
+        // A stale packet is late. Only a run of them means the clock moved back.
+        let jump = delta.unsigned_abs() as usize >= SLOTS * frames
+            && (delta > 0 || self.late_run >= SLOTS);
+        if frames != self.frames || changed || jump {
             self.frames = frames;
             self.period = frames as u64 * 1_000_000_000 / u64::from(info.sample_rate);
             self.next_time = now + DELAY_NS;
@@ -176,9 +203,11 @@ impl Playout {
             delta = 0;
         }
         if delta < 0 {
+            self.late_run += 1;
             self.stats.late_packets += 1;
             return Ok(());
         }
+        self.late_run = 0;
         if !(delta as usize).is_multiple_of(frames) {
             return Err(ControlError::StreamMismatch);
         }
@@ -214,18 +243,18 @@ impl Playout {
         Ok(())
     }
 
-    fn pop(&mut self, now: u64, out: &mut [f32]) -> usize {
+    fn pop(&mut self, now: u64, out: &mut [MaybeUninit<f32>], selected: usize) -> usize {
         let count = self.channels * self.frames;
         if self.frames == 0 || now < self.next_time || out.len() < count {
             return 0;
         }
         let mask = self.received[self.head];
         if mask == 0 {
-            out[..count].fill(0.0);
+            out[..count].fill(MaybeUninit::new(0.0));
         } else {
-            out[..count].copy_from_slice(&self.pcm[self.head * count..][..count]);
+            out[..count].write_copy_of_slice(&self.pcm[self.head * count..][..count]);
         }
-        if mask != (1 << self.streams) - 1 {
+        if mask != (1 << selected) - 1 {
             self.stats.concealed_frames += self.frames as u64;
         }
         self.received[self.head] = 0;
@@ -243,8 +272,44 @@ impl Playout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opensoundcard_aes67::{control::DiscoverySource, sdp::AudioStream, SampleRate};
+    use opensoundcard_aes67::{
+        control::DiscoverySource, pcm::Encoding, sdp::AudioStream, SampleRate,
+    };
     use std::net::Ipv4Addr;
+
+    fn read(session: &mut Session, now: u64, out: &mut [f32]) -> (usize, OscAes67PlayoutStats) {
+        // Safety: read writes only initialized samples.
+        session.read(now, unsafe {
+            &mut *(out as *mut [f32] as *mut [MaybeUninit<f32>])
+        })
+    }
+
+    fn packet(lane_ip: u8, ssrc: u32, timestamp: u32, frames: u16) -> PacketInfo {
+        PacketInfo {
+            sample_rate: 96_000,
+            channel_count: 2,
+            frame_count: frames,
+            encoding: Encoding::L24,
+            payload_type: 98,
+            sequence_number: 0,
+            timestamp,
+            ssrc,
+            src_ip: Ipv4Addr::new(192, 0, 2, lane_ip),
+            dst_ip: Ipv4Addr::new(239, 69, 0, 1),
+            src_port: 5004,
+            dst_port: 5004,
+            packet_len: 0,
+            rtp_payload_len: 0,
+        }
+    }
+
+    fn pop(playout: &mut Playout, now: u64, selected: usize) -> Vec<f32> {
+        let mut out = vec![MaybeUninit::new(f32::NAN); playout.channels * playout.frames];
+        assert_eq!(playout.pop(now, &mut out, selected), playout.frames);
+        out.iter()
+            .map(|sample| unsafe { sample.assume_init() })
+            .collect()
+    }
 
     fn card(id: u8, rate: SampleRate, channels: u8, width: u8) -> Session {
         let ip = Ipv4Addr::new(192, 0, 2, id);
@@ -299,8 +364,8 @@ mod tests {
                 for packet in bytes[..length * sender.tx.len()].chunks_exact(length).rev() {
                     receiver.ingest(packet, now).unwrap();
                 }
-                assert_eq!(receiver.read(now + DELAY_NS - 1, &mut output).0, 0);
-                let (count, stats) = receiver.read(now + DELAY_NS, &mut output);
+                assert_eq!(read(&mut receiver, now + DELAY_NS - 1, &mut output).0, 0);
+                let (count, stats) = read(&mut receiver, now + DELAY_NS, &mut output);
                 assert_eq!(count, frames);
                 assert_eq!(stats.decoded_frames, ((block + 1) * frames) as u64);
                 assert_eq!(stats.concealed_frames, 0);
@@ -329,7 +394,7 @@ mod tests {
                     receiver.ingest(packet, now).unwrap();
                 }
             }
-            assert_eq!(receiver.read(now + DELAY_NS, &mut output).0, 12);
+            assert_eq!(read(&mut receiver, now + DELAY_NS, &mut output).0, 12);
         }
         assert_eq!(receiver.rx.stats.concealed_frames, 12);
         assert_eq!(receiver.rx.stats.duplicate_packets, 1);
@@ -337,5 +402,106 @@ mod tests {
             let missing = (32..64).contains(&(i % 128));
             assert_eq!(*sample, if missing { 0.0 } else { 0.5 });
         }
+    }
+
+    #[test]
+    fn tx_packets_above_the_tx_limit_are_rejected_at_creation() {
+        let mut config = ControlConfig::new(Ipv4Addr::new(192, 0, 2, 1), [2, 0, 0, 0, 0, 1], 2);
+        config.tx_stream.sample_rate = SampleRate::Hz96000;
+        config.tx_stream.channel_count = 2;
+        config.tx_stream.samples_per_packet = OSC_AES67_MAX_PACKET_FRAMES as u16 * 2;
+        assert!(Session::new(config).is_none());
+        config.tx_stream.samples_per_packet = OSC_AES67_MAX_PACKET_FRAMES as u16;
+        assert!(Session::new(config).is_some());
+    }
+
+    #[test]
+    fn single_96_khz_stream_with_2_ms_packets_plays_out() {
+        let mut receiver = card(2, SampleRate::Hz96000, 2, 2);
+        let mut tx = receiver.tx[0];
+        tx.src_ip = Ipv4Addr::new(192, 0, 2, 1);
+        tx.dst_ip = Ipv4Addr::new(239, 69, 0, 10);
+        tx.samples_per_packet = 192;
+        let mut stream = AudioStream::new("Long packets", tx.src_ip, tx.dst_ip);
+        stream.channels = 2;
+        stream.sample_rate = 96_000;
+        stream.ptime_ms = 2.0;
+        tx.dst_port = stream.dst_port;
+        tx.payload_type = stream.payload_type;
+        tx.encoding = stream.encoding;
+        receiver
+            .control
+            .register_discovered(stream, tx.src_ip, DiscoverySource::Sap);
+        let input: Vec<_> = (0..192 * 2).map(|i| i as f32 / 8192.0 - 0.5).collect();
+        let mut bytes = [0; 1500];
+        let (length, _) = encode_packet(&tx, &input, 192, &mut bytes).unwrap();
+        receiver.ingest(&bytes[..length], 0).unwrap();
+        let mut output = vec![0.0; OSC_AES67_MAX_RX_PACKET_FRAMES * 2];
+        assert_eq!(read(&mut receiver, DELAY_NS, &mut output).0, 192);
+        assert_eq!(output[..input.len()], input);
+    }
+
+    #[test]
+    fn a_new_sender_never_joins_the_previous_senders_block() {
+        let mut playout = Playout::new(4, 2);
+        playout
+            .push(0, packet(1, 10, 0, 12), &[0.5; 24], 0)
+            .unwrap();
+        playout
+            .push(1, packet(2, 20, 0, 12), &[0.25; 24], 0)
+            .unwrap();
+        let block = pop(&mut playout, DELAY_NS, 2);
+        assert_eq!(block, [0.0, 0.0, 0.25, 0.25].repeat(12));
+        // A refresh of the same set keeps its queued audio.
+        playout
+            .push(1, packet(2, 20, 12, 12), &[0.25; 24], 0)
+            .unwrap();
+        playout
+            .push(0, packet(2, 21, 12, 12), &[0.5; 24], 0)
+            .unwrap();
+        let block = pop(&mut playout, DELAY_NS + 125_000, 2);
+        assert_eq!(block, [0.5, 0.5, 0.25, 0.25].repeat(12));
+    }
+
+    #[test]
+    fn stale_packets_are_late_until_a_run_shows_a_clock_jump() {
+        let mut playout = Playout::new(2, 1);
+        let mut now = 0;
+        for block in 0..=SLOTS as u32 {
+            playout
+                .push(0, packet(1, 10, block * 12, 12), &[0.5; 24], now)
+                .unwrap();
+            pop(&mut playout, now + DELAY_NS, 1);
+            now += playout.period;
+        }
+        let cursor = playout.next_timestamp;
+        for _ in 0..SLOTS {
+            playout
+                .push(0, packet(1, 10, 0, 12), &[0.5; 24], now)
+                .unwrap();
+        }
+        assert_eq!(playout.stats.late_packets, SLOTS as u64);
+        assert_eq!(playout.next_timestamp, cursor);
+        // The run continues, so the sender's clock moved back.
+        playout
+            .push(0, packet(1, 10, 0, 12), &[0.5; 24], now)
+            .unwrap();
+        assert_eq!(playout.next_timestamp, 0);
+    }
+
+    #[test]
+    fn concealment_counts_only_the_selected_lanes() {
+        let mut playout = Playout::new(4, 2);
+        playout
+            .push(0, packet(1, 10, 0, 12), &[0.5; 24], 0)
+            .unwrap();
+        playout
+            .push(0, packet(1, 10, 12, 12), &[0.5; 24], 0)
+            .unwrap();
+        let block = pop(&mut playout, DELAY_NS, 1);
+        assert_eq!(block, [0.5, 0.5, 0.0, 0.0].repeat(12));
+        assert_eq!(playout.stats.concealed_frames, 0);
+        pop(&mut playout, DELAY_NS + 125_000, 2);
+        assert_eq!(playout.stats.concealed_frames, 12);
     }
 }

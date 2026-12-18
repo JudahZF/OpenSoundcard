@@ -1,5 +1,6 @@
 use crate::status::{OscStatusSnapshot, OscStreamState};
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const OSC_CHANNEL_COUNT: usize = 64;
@@ -262,11 +263,12 @@ impl SpscPcmRing {
         written
     }
 
+    /// Fill all of `output`, which may be uninitialized. Missing frames are silent.
+    ///
     /// # Safety
     /// Only the single consumer may read from this ring.
-    pub unsafe fn read_interleaved(&self, output: &mut [f32]) -> usize {
+    pub unsafe fn read_interleaved(&self, output: &mut [MaybeUninit<f32>]) -> usize {
         debug_assert_eq!(output.len() % self.channel_count, 0);
-        output.fill(0.0);
         let requested = output.len() / self.channel_count;
         let read = self.read_index.load(Ordering::Relaxed);
         let write = self.write_index.load(Ordering::Acquire);
@@ -278,11 +280,12 @@ impl SpscPcmRing {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.samples.as_ptr().add(source).cast::<f32>(),
-                    output.as_mut_ptr().add(destination),
+                    output.as_mut_ptr().add(destination).cast::<f32>(),
                     self.channel_count,
                 );
             }
         }
+        output[read_frames * self.channel_count..].fill(MaybeUninit::new(0.0));
         self.read_index
             .store(read + read_frames as u64, Ordering::Release);
         if read_frames < requested {
@@ -373,14 +376,17 @@ mod tests {
     #[test]
     fn spsc_ring_drops_new_frames_instead_of_overwriting_unread_audio() {
         let ring = SpscPcmRing::new(2, 2);
-        let mut output = [0.0; 4];
+        let mut output = [MaybeUninit::uninit(); 4];
         // This thread owns both ends.
         unsafe {
             assert_eq!(ring.write_interleaved(&[1.0, 2.0, 3.0, 4.0]), 2);
             assert_eq!(ring.write_interleaved(&[5.0, 6.0]), 0);
             assert_eq!(ring.read_interleaved(&mut output), 2);
         }
-        assert_eq!(output, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            output.map(|s| unsafe { s.assume_init() }),
+            [1.0, 2.0, 3.0, 4.0]
+        );
         assert_eq!(ring.overrun_count(), 1);
     }
 }

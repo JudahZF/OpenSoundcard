@@ -1,8 +1,9 @@
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::net::Ipv4Addr;
-use std::slice;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::{ptr, slice};
 
 use opensoundcard_aes67::{
     self as aes67,
@@ -229,14 +230,19 @@ impl OscEngine {
     }
 
     fn status_snapshot(&self) -> OscStatusSnapshot {
+        let read_index = self.ring.read_index();
+        let write_index = self.ring.write_index();
+        // The consumer and producer can both move between the two loads.
+        let read_index =
+            read_index.max(write_index.saturating_sub(self.ring.capacity_frames() as u64));
         OscStatusSnapshot {
             struct_size: std::mem::size_of::<OscStatusSnapshot>() as u32,
             state: stream_state(self.state.load(Ordering::Relaxed)),
             sample_rate: self.sample_rate,
             channel_count: self.ring.channel_count() as u32,
             capacity_frames: self.ring.capacity_frames() as u32,
-            read_index: self.ring.read_index(),
-            write_index: self.ring.write_index(),
+            read_index,
+            write_index,
             packet_count: self.packet_count.load(Ordering::Relaxed),
             decoded_frame_count: self.decoded_frame_count.load(Ordering::Relaxed),
             underrun_count: self.ring.underrun_count(),
@@ -463,9 +469,11 @@ fn snapshot_to_ffi(snapshot: aes67_control::ControlSnapshot) -> OscAes67ControlS
 
 fn discovered_to_ffi(stream: DiscoveredStream) -> OscAes67DiscoveredStream {
     let mut session_name = [0; 64];
-    let name = stream.session_name.as_bytes();
-    let name_len = name.len().min(session_name.len().saturating_sub(1));
-    session_name[..name_len].copy_from_slice(&name[..name_len]);
+    // Keep the terminating NUL and cut on a character boundary.
+    let name = &stream.session_name[..stream
+        .session_name
+        .floor_char_boundary(session_name.len() - 1)];
+    session_name[..name.len()].copy_from_slice(name.as_bytes());
     let ptp_domain = stream.stream.ptp_domain.map(u32::from).unwrap_or(u32::MAX);
     let mut ptp_grandmaster_identity = [0; 8];
     if let Some(gmid) = stream.stream.ptp_gmid.as_deref() {
@@ -594,8 +602,7 @@ pub unsafe extern "C" fn osc_stagebox_build_identity_frame(
     if out_capacity < frame.len() {
         return OscProtocolResult::OutputBufferTooSmall;
     }
-    let output = unsafe { slice::from_raw_parts_mut(out_frame, out_capacity) };
-    output[..frame.len()].copy_from_slice(&frame);
+    unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), out_frame, frame.len()) };
     OscProtocolResult::Ok
 }
 
@@ -658,7 +665,11 @@ pub unsafe extern "C" fn osc_protocol_decode_audio(
         return OscProtocolResult::UnsupportedProfile;
     };
     let frame = unsafe { slice::from_raw_parts(frame, frame_len) };
-    let output = unsafe { slice::from_raw_parts_mut(output, output_capacity) };
+    // C may pass uninitialized storage. One packet is small and not on the HAL path.
+    let output = unsafe {
+        ptr::write_bytes(output, 0, output_capacity);
+        slice::from_raw_parts_mut(output, output_capacity)
+    };
     match allen_heath::decode_audio(protocol, frame, max_channels as usize, output) {
         Ok(info) => {
             if !out_info.is_null() {
@@ -705,7 +716,10 @@ pub unsafe extern "C" fn osc_protocol_encode_audio(
         return OscProtocolResult::InvalidArgument;
     };
     let input = unsafe { slice::from_raw_parts(input, input_len) };
-    let out_frame = unsafe { slice::from_raw_parts_mut(out_frame, out_capacity) };
+    let out_frame = unsafe {
+        ptr::write_bytes(out_frame, 0, out_capacity);
+        slice::from_raw_parts_mut(out_frame, out_capacity)
+    };
 
     match allen_heath::encode_audio(&tx_config, input, frame_count as usize, out_frame) {
         Ok(encoded_len) => {
@@ -796,7 +810,10 @@ pub unsafe extern "C" fn osc_aes67_decode_packet(
         return OscProtocolResult::InvalidArgument;
     };
     let frame = unsafe { slice::from_raw_parts(frame, frame_len) };
-    let output = unsafe { slice::from_raw_parts_mut(output, output_capacity) };
+    let output = unsafe {
+        ptr::write_bytes(output, 0, output_capacity);
+        slice::from_raw_parts_mut(output, output_capacity)
+    };
     match aes67_control::decode_packet(&config, frame, output) {
         Ok(info) => {
             if !out_info.is_null() {
@@ -840,7 +857,10 @@ pub unsafe extern "C" fn osc_aes67_encode_packet(
         return OscProtocolResult::InvalidArgument;
     };
     let input = unsafe { slice::from_raw_parts(input, input_len) };
-    let out_frame = unsafe { slice::from_raw_parts_mut(out_frame, out_capacity) };
+    let out_frame = unsafe {
+        ptr::write_bytes(out_frame, 0, out_capacity);
+        slice::from_raw_parts_mut(out_frame, out_capacity)
+    };
     match aes67_control::encode_packet(&config, input, frame_count as usize, out_frame) {
         Ok((encoded_len, info)) => {
             if !out_len.is_null() {
@@ -980,13 +1000,13 @@ pub unsafe extern "C" fn osc_aes67_control_copy_discovered_streams(
         return 0;
     };
     let streams = session.control.discovered_streams();
-    if !out_streams.is_null() && capacity > 0 {
-        let out_streams = unsafe { slice::from_raw_parts_mut(out_streams, capacity) };
-        for (slot, stream) in out_streams.iter_mut().zip(streams.iter().cloned()) {
-            *slot = discovered_to_ffi(stream);
+    let count = streams.len();
+    if !out_streams.is_null() {
+        for (index, stream) in streams.into_iter().take(capacity).enumerate() {
+            unsafe { out_streams.add(index).write(discovered_to_ffi(stream)) };
         }
     }
-    streams.len()
+    count
 }
 
 /// Copy the currently selected AES67 stream, if any.
@@ -1065,7 +1085,10 @@ pub unsafe extern "C" fn osc_aes67_encode_block(
         return 0;
     };
     let input = unsafe { slice::from_raw_parts(input, input_samples) };
-    let out = unsafe { slice::from_raw_parts_mut(out, capacity) };
+    let out = unsafe {
+        ptr::write_bytes(out, 0, capacity);
+        slice::from_raw_parts_mut(out, capacity)
+    };
     session.encode(input, out).unwrap_or(0)
 }
 
@@ -1112,7 +1135,7 @@ pub unsafe extern "C" fn osc_aes67_playout(
     let Some(mut session) = control_from_raw(control).and_then(|c| c.lock().ok()) else {
         return 0;
     };
-    let output = unsafe { slice::from_raw_parts_mut(output, capacity) };
+    let output = unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<f32>>(), capacity) };
     let (count, snapshot) = session.read(now_ns, output);
     unsafe {
         *stats = snapshot;
@@ -1195,16 +1218,19 @@ pub unsafe extern "C" fn osc_engine_read_interleaved(
         return 0;
     }
 
-    let output = unsafe { slice::from_raw_parts_mut(output, sample_count) };
+    let output =
+        unsafe { slice::from_raw_parts_mut(output.cast::<MaybeUninit<f32>>(), sample_count) };
     let previous_underruns = engine.ring.underrun_count();
     let frames_read = unsafe { engine.ring.read_interleaved(output) };
 
-    if engine.state.load(Ordering::Relaxed) == OscStreamState::Running as i32
-        && engine.ring.underrun_count() > previous_underruns
-    {
-        engine
-            .state
-            .store(OscStreamState::Underrun as i32, Ordering::Relaxed);
+    // A concurrent osc_engine_set_running(false) must win.
+    if engine.ring.underrun_count() > previous_underruns {
+        let _ = engine.state.compare_exchange(
+            OscStreamState::Running as i32,
+            OscStreamState::Underrun as i32,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     frames_read as u32
@@ -1247,11 +1273,12 @@ pub unsafe extern "C" fn osc_engine_write_interleaved(
         .decoded_frame_count
         .fetch_add(frames_written as u64, Ordering::Relaxed);
 
-    if engine.state.load(Ordering::Relaxed) == OscStreamState::Underrun as i32 {
-        engine
-            .state
-            .store(OscStreamState::Running as i32, Ordering::Relaxed);
-    }
+    let _ = engine.state.compare_exchange(
+        OscStreamState::Underrun as i32,
+        OscStreamState::Running as i32,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 }
 
 /// Copy the current engine status into `out_status`.
@@ -1576,6 +1603,18 @@ mod tests {
         );
         assert_eq!(offset_of!(OscAes67DiscoveredStream, ssrc), 112);
         assert_eq!(offset_of!(OscAes67DiscoveredStream, last_seen_ms), 120);
+    }
+
+    #[test]
+    fn long_session_names_stay_valid_utf8() {
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let control = aes67_control::Control::new(ControlConfig::new(ip, [2, 0, 0, 0, 0, 1], 2));
+        let name = format!("{}é", "a".repeat(62));
+        let stream = aes67::sdp::AudioStream::new(name, ip, Ipv4Addr::new(239, 69, 0, 1));
+        control.register_discovered(stream, ip, aes67_control::DiscoverySource::Sap);
+        let record = discovered_to_ffi(control.discovered_streams().remove(0));
+        let name = std::ffi::CStr::from_bytes_until_nul(&record.session_name).unwrap();
+        assert_eq!(name.to_str(), Ok("a".repeat(62).as_str()));
     }
 
     #[test]

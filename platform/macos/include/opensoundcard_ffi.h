@@ -12,7 +12,15 @@
 
 #define OSC_CHANNEL_COUNT 64
 
+/**
+ * Largest TX packet and `osc_aes67_encode_block` input, in frames.
+ */
 #define OSC_AES67_MAX_PACKET_FRAMES 96
+
+/**
+ * Largest RX packet and `osc_aes67_playout` block: 4 ms at 96 kHz.
+ */
+#define OSC_AES67_MAX_RX_PACKET_FRAMES 384
 
 #define OSC_AES67_STREAM_FLAG_VLAN_TAGGED (1 << 0)
 
