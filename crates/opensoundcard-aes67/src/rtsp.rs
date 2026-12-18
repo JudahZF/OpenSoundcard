@@ -13,10 +13,14 @@ use crate::sdp::{AudioStream, SdpError};
 
 const SERVER_POLL: Duration = Duration::from_millis(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total time a DESCRIBE may take, however the response trickles in.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDLER_POLL: Duration = Duration::from_millis(250);
 const MAX_IDLE: Duration = Duration::from_secs(5);
 const MAX_MESSAGE_BUFFER: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 16;
+const MAX_WATCHES: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_PORT: u16 = 554;
 
@@ -152,6 +156,7 @@ impl Subscription {
             .ok_or_else(|| RtspError::Url(format!("{url} (cannot resolve {host})")))?;
         let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(Self {
             stream,
             url: parsed,
@@ -179,7 +184,7 @@ impl Subscription {
 
     pub fn next_update(&mut self) -> Result<AudioStream, RtspError> {
         loop {
-            if let Message::Request(request) = self.read_message()? {
+            if let Message::Request(request) = self.read_message(None)? {
                 if *request.method() == Method::Announce {
                     if let Some(cseq) = request.header(&headers::CSEQ).cloned() {
                         Response::builder(Version::V1_0, StatusCode::Ok)
@@ -194,14 +199,17 @@ impl Subscription {
     }
 
     fn read_response(&mut self) -> Result<Response<Vec<u8>>, RtspError> {
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
         loop {
-            if let Message::Response(response) = self.read_message()? {
+            if let Message::Response(response) = self.read_message(Some(deadline))? {
                 return Ok(response);
             }
         }
     }
 
-    fn read_message(&mut self) -> Result<Message<Vec<u8>>, RtspError> {
+    /// Reads one message. Without a deadline it waits as long as the
+    /// connection stays open.
+    fn read_message(&mut self, deadline: Option<Instant>) -> Result<Message<Vec<u8>>, RtspError> {
         let mut tmp = [0; 4096];
         loop {
             match Message::<Vec<u8>>::parse(&self.buffer) {
@@ -212,6 +220,17 @@ impl Subscription {
                 Err(ParseError::Incomplete(_)) => {}
                 Err(ParseError::Error) => return Err(RtspError::Protocol),
             }
+            let timeout = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(RtspError::Io(std::io::ErrorKind::TimedOut.into()));
+                    }
+                    remaining
+                }
+                None => READ_TIMEOUT,
+            };
+            self.stream.set_read_timeout(Some(timeout))?;
             match self.stream.read(&mut tmp) {
                 Ok(0) => return Err(RtspError::Closed),
                 Ok(len) => {
@@ -237,7 +256,10 @@ fn handle(
     sessions: Arc<dyn Sessions>,
     stop: &AtomicBool,
 ) -> Result<(), RtspError> {
+    // macOS hands out accepted sockets with the listener's non-blocking flag.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(HANDLER_POLL))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let mut buffer = Vec::new();
     let mut tmp = [0; 4096];
     let mut watched: HashMap<SessionTarget, Watch> = HashMap::new();
@@ -268,7 +290,8 @@ fn handle(
                 last_activity = Instant::now();
             }
             Err(error) if would_block(&error) => {
-                if last_activity.elapsed() >= MAX_IDLE {
+                // Watching clients wait silently for ANNOUNCE updates.
+                if watched.is_empty() && last_activity.elapsed() >= MAX_IDLE {
                     return Err(RtspError::Closed);
                 }
             }
@@ -306,6 +329,11 @@ fn handle_request(
                 .as_ref()
                 .and_then(|uri| SessionTarget::from_path(uri.path()));
             match target {
+                Some(target) if !watched.contains_key(&target) && watched.len() >= MAX_WATCHES => {
+                    response(StatusCode::ServiceUnavailable)
+                        .empty()
+                        .write(stream)?;
+                }
                 Some(target) => match sessions.describe(&target) {
                     Some(sdp) => {
                         response(StatusCode::Ok)
@@ -411,12 +439,21 @@ fn would_block(error: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use std::sync::Mutex;
 
     struct Fixed(String);
 
     impl Sessions for Fixed {
         fn describe(&self, target: &SessionTarget) -> Option<String> {
             matches!(target, SessionTarget::ById(0)).then(|| self.0.clone())
+        }
+    }
+
+    struct Changing(Mutex<String>);
+
+    impl Sessions for Changing {
+        fn describe(&self, target: &SessionTarget) -> Option<String> {
+            matches!(target, SessionTarget::ById(0)).then(|| self.0.lock().unwrap().clone())
         }
     }
 
@@ -519,6 +556,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250));
         let mut byte = [0];
         assert!(matches!(rejected.read(&mut byte), Ok(0)));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn describe_times_out_on_silent_server() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let started = Instant::now();
+        let result = describe(&format!("rtsp://127.0.0.1:{port}/by-id/0"));
+        assert!(
+            matches!(result, Err(RtspError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < RESPONSE_TIMEOUT + Duration::from_secs(1));
+        drop(listener);
+    }
+
+    #[test]
+    fn idle_watcher_receives_later_announce() {
+        let sessions = Arc::new(Changing(Mutex::new(sample_sdp("Line"))));
+        let (port, stop, server) = spawn_stoppable_server(sessions.clone());
+        let mut subscription =
+            Subscription::connect(&format!("rtsp://127.0.0.1:{port}/by-id/0")).unwrap();
+        assert_eq!(subscription.describe().unwrap().session_name, "Line");
+        std::thread::sleep(MAX_IDLE + Duration::from_millis(500));
+        *sessions.0.lock().unwrap() = sample_sdp("Renamed");
+        assert_eq!(subscription.next_update().unwrap().session_name, "Renamed");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn caps_watches_per_connection() {
+        let (port, stop, server) = spawn_stoppable_server(Arc::new(Fixed(sample_sdp("Line"))));
+        let mut subscription =
+            Subscription::connect(&format!("rtsp://127.0.0.1:{port}/by-id/0")).unwrap();
+        for index in 0..=MAX_WATCHES {
+            subscription
+                .url
+                .set_path(&format!("/by-name/missing-{index}"));
+            let result = subscription.describe();
+            if index < MAX_WATCHES {
+                assert!(matches!(result, Err(RtspError::NotFound)));
+            } else {
+                assert!(
+                    matches!(result, Err(RtspError::Status(status)) if status == "ServiceUnavailable")
+                );
+            }
+        }
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
     }

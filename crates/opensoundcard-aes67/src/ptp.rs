@@ -47,6 +47,10 @@ pub enum PtpError {
 impl PtpTracker {
     pub fn observe(&mut self, payload: &[u8]) -> Result<PtpMessage, PtpError> {
         let message = parse(payload)?;
+        if self.status.domain != Some(message.domain) {
+            // The grandmaster belongs to the previous domain.
+            self.status.grandmaster_identity = None;
+        }
         self.status.domain = Some(message.domain);
         self.status.last_sequence_id = Some(message.sequence_id);
         match message.message_type {
@@ -164,6 +168,15 @@ mod tests {
         sync[4] = 24;
         tracker.observe(&sync).unwrap();
         assert_eq!(tracker.status().sync_count, 1);
+        assert_eq!(
+            tracker.status().grandmaster_identity,
+            Some([0, 1, 2, 3, 4, 5, 6, 7])
+        );
+
+        sync[4] = 7;
+        tracker.observe(&sync).unwrap();
+        assert_eq!(tracker.status().domain, Some(7));
+        assert_eq!(tracker.status().grandmaster_identity, None);
     }
 
     #[test]

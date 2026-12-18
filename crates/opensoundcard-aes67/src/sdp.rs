@@ -138,10 +138,11 @@ pub fn from_sdp(sdp: &str) -> Result<AudioStream, SdpError> {
     let rtpmap = find_rtpmap(media, payload_type)?;
     let encoding = Encoding::from_name(&rtpmap.encoding_name)
         .ok_or_else(|| SdpError::Unsupported(format!("encoding {}", rtpmap.encoding_name)))?;
-    let channels = rtpmap
-        .encoding_params
-        .unwrap_or(1)
-        .clamp(1, crate::MAX_CHANNELS as i32) as u8;
+    let channels = rtpmap.encoding_params.unwrap_or(1);
+    let channels = u8::try_from(channels)
+        .ok()
+        .filter(|channels| (1..=crate::MAX_CHANNELS).contains(channels))
+        .ok_or_else(|| SdpError::Unsupported(format!("{channels} channels")))?;
     let sample_rate = u32::try_from(rtpmap.clock_rate)
         .ok()
         .and_then(crate::SampleRate::from_hz)
@@ -214,6 +215,7 @@ fn first_fmt(fmt: &str) -> Result<u8, SdpError> {
     fmt.split_whitespace()
         .next()
         .and_then(|value| value.parse().ok())
+        .filter(|payload_type| *payload_type <= 127)
         .ok_or(SdpError::Missing("m= payload type"))
 }
 
@@ -221,21 +223,16 @@ fn find_rtpmap(
     media: &MediaDescription,
     payload_type: u8,
 ) -> Result<&sdp_rs::lines::attribute::Rtpmap, SdpError> {
-    let mut only = None;
-    let mut count = 0;
-    for attr in &media.attributes {
-        if let Attribute::Rtpmap(rtpmap) = attr {
-            count += 1;
-            only = Some(rtpmap);
-            if rtpmap.payload_type == payload_type as u32 {
-                return Ok(rtpmap);
+    media
+        .attributes
+        .iter()
+        .find_map(|attr| match attr {
+            Attribute::Rtpmap(rtpmap) if rtpmap.payload_type == u32::from(payload_type) => {
+                Some(rtpmap)
             }
-        }
-    }
-    if count == 1 {
-        return Ok(only.expect("count says one rtpmap exists"));
-    }
-    Err(SdpError::Missing("a=rtpmap"))
+            _ => None,
+        })
+        .ok_or(SdpError::Missing("a=rtpmap"))
 }
 
 fn parse_clock_domain(value: &str) -> Option<u8> {
@@ -316,6 +313,27 @@ mod tests {
         assert!(matches!(
             AudioStream::from_sdp(&sdp),
             Err(SdpError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_channels_payload_type_and_unmatched_rtpmap() {
+        let sdp = stream().to_sdp();
+        let mono = sdp.replace("L24/48000/8", "L24/48000");
+        assert_eq!(AudioStream::from_sdp(&mono).unwrap().channels, 1);
+        for channels in ["L24/48000/0", "L24/48000/129", "L24/48000/300"] {
+            assert!(matches!(
+                AudioStream::from_sdp(&sdp.replace("L24/48000/8", channels)),
+                Err(SdpError::Unsupported(_))
+            ));
+        }
+        assert!(matches!(
+            AudioStream::from_sdp(&sdp.replace("97", "200")),
+            Err(SdpError::Missing("m= payload type"))
+        ));
+        assert!(matches!(
+            AudioStream::from_sdp(&sdp.replace("rtpmap:97", "rtpmap:98")),
+            Err(SdpError::Missing("a=rtpmap"))
         ));
     }
 }
