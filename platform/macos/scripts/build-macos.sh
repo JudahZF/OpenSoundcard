@@ -53,10 +53,13 @@ run_with_nix_dev_shell() {
 }
 
 build_rust_release_library() {
+	# The driver and the Xcode project link the archive from this directory.
+	local -a build=(cargo build --locked --release -p opensoundcard-core --target-dir "$REPO_ROOT/target")
+
 	if command -v cargo >/dev/null 2>&1; then
-		cargo build --locked --release -p opensoundcard-core
+		"${build[@]}"
 	else
-		run_with_nix_dev_shell cargo build --locked --release -p opensoundcard-core
+		run_with_nix_dev_shell "${build[@]}"
 	fi
 }
 

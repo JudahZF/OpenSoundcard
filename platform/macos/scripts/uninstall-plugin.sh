@@ -85,42 +85,38 @@ if [[ "$INSTALL_DIR" == /Library/* ]]; then
 	echo "Removing from the system HAL directory. macOS usually requires sudo here."
 fi
 
-removed_bundle=0
-
 if [[ "$DRY_RUN" -eq 1 ]]; then
 	run rm -rf "$DEST_BUNDLE"
 	echo "Would remove: $DEST_BUNDLE"
-	removed_bundle=1
 elif [[ ! -e "$DEST_BUNDLE" ]]; then
 	echo "No installed bundle found at: $DEST_BUNDLE"
 else
 	run_with_optional_sudo rm -rf "$DEST_BUNDLE"
 	echo "Removed: $DEST_BUNDLE"
-	removed_bundle=1
 fi
 
-if [[ "$removed_bundle" -eq 1 ]]; then
-	# The persisted copy lives in _coreaudiod's per-user cache directory.
-	if [[ "$DRY_RUN" -eq 1 ]]; then
-		echo "dry-run: sudo -u _coreaudiod sh -c 'rm -f \"\$(getconf DARWIN_USER_CACHE_DIR)$PERSISTED_CONFIG_NAME\"'"
-	else
-		sudo -u _coreaudiod /bin/sh -c \
-			'cache_dir="$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)" && /bin/rm -f "${cache_dir}$1"' \
-			sh "$PERSISTED_CONFIG_NAME" ||
-			echo "warning: could not remove the persisted driver config." >&2
-	fi
+# Clean up and restart even when the bundle is already gone, so a second run
+# completes an uninstall whose restart failed.
+# The persisted copy lives in _coreaudiod's per-user cache directory.
+if [[ "$DRY_RUN" -eq 1 ]]; then
+	echo "dry-run: sudo -u _coreaudiod sh -c 'rm -f \"\$(getconf DARWIN_USER_CACHE_DIR)$PERSISTED_CONFIG_NAME\"'"
+else
+	sudo -u _coreaudiod /bin/sh -c \
+		'cache_dir="$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)" && /bin/rm -f "${cache_dir}$1"' \
+		sh "$PERSISTED_CONFIG_NAME" ||
+		echo "warning: could not remove the persisted driver config." >&2
+fi
 
-	# Only clean up our own IPC entries. Never recursively remove a shared path.
-	if [[ ! -L "$BRIDGE_DIR" && -d "$BRIDGE_DIR" && -O "$BRIDGE_DIR" ]]; then
-		run rm -f "$BRIDGE_DIR"/{manager_control,manager_status,pcm_bridge,output_pcm_bridge}
-		run rmdir "$BRIDGE_DIR" || echo "Leaving nonempty $BRIDGE_DIR in place." >&2
-	fi
+# Only clean up our own IPC entries. Never recursively remove a shared path.
+if [[ ! -L "$BRIDGE_DIR" && -d "$BRIDGE_DIR" && -O "$BRIDGE_DIR" ]]; then
+	run rm -f "$BRIDGE_DIR"/{manager_control,manager_status,pcm_bridge,output_pcm_bridge}
+	run rmdir "$BRIDGE_DIR" || echo "Leaving nonempty $BRIDGE_DIR in place." >&2
+fi
 
-	if [[ "$DRY_RUN" -eq 1 ]]; then
-		"$SCRIPT_DIR/restart-coreaudiod.sh" --dry-run
-	else
-		"$SCRIPT_DIR/restart-coreaudiod.sh"
-	fi
+if [[ "$DRY_RUN" -eq 1 ]]; then
+	"$SCRIPT_DIR/restart-coreaudiod.sh" --dry-run
+else
+	"$SCRIPT_DIR/restart-coreaudiod.sh"
 fi
 
 cat <<EOF

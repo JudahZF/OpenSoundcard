@@ -59,8 +59,11 @@ Additional streams use successive free groups with their own SSRCs. The
 manager moves conflicting groups and advertises each stream via SAP/SDP
 and mDNS with RTSP DESCRIBE.
 
-For 128 channels at 96 kHz, configure the peer for four streams per direction.
-Use the same source IP, rate, encoding, packet time and RTP timestamp for
+Configure the peer to match the layout the manager selects, shown under
+**Streams each way**. With a 1,500-byte MTU, 128 channels at 96 kHz use four
+32-channel streams per direction. A larger MTU can select fewer, wider
+streams. Every peer stream must use the manager's rate, stream width and
+packet time. Use one source IP, one encoding and the same RTP timestamp for
 each set of simultaneous samples. Use a shared name with channel ranges,
 such as `OpenSoundcard AES67 TX 1-32`, then `33-64`, `65-96` and `97-128`.
 The receiver waits for all named ranges before mapping them. A missing RTP
