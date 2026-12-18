@@ -1,5 +1,7 @@
 # Driver architecture options
 
+These are the original design notes. The [current implementation](../README.md) uses Rust protocol libraries and a macOS HAL plug-in. The former Windows submodule is no longer required.
+
 ## Goal
 
 Build OpenSoundcard as a cross-platform open virtual sound-card stack, starting with GigaACE.

@@ -1,0 +1,13 @@
+[workspace]
+members = [
+  "crates/opensoundcard-allen-heath",
+  "crates/opensoundcard-aes67",
+  "crates/opensoundcard-core",
+  "crates/opensoundcard-gigace",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/JudahZF/OpenSoundcard"
