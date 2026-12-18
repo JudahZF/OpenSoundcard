@@ -4,6 +4,10 @@ import SwiftUI
 struct OpenSoundcardManagerApp: App {
   @StateObject private var statusModel = StatusModel()
 
+  init() {
+    precondition(OpenSoundcardFFISmokeTest.run(), "OpenSoundcard FFI ABI mismatch")
+  }
+
   var body: some Scene {
     WindowGroup {
       ContentView()

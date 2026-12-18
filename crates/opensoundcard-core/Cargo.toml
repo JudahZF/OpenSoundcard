@@ -9,3 +9,5 @@ repository.workspace = true
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+opensoundcard-aes67 = { path = "../opensoundcard-aes67" }
+opensoundcard-allen-heath = { path = "../opensoundcard-allen-heath" }

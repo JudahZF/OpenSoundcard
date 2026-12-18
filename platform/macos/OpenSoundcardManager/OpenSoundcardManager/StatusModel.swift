@@ -23,6 +23,7 @@ final class StatusModel: ObservableObject {
   @Published private(set) var decodedFramesPerSecond: Double = 0
   @Published private(set) var demoToneEnabled = false
   @Published private(set) var diagnosticsExportStatus = "Not exported"
+  @Published private(set) var selectedProtocolProfile = ProtocolProfile.gigaAce
   @Published private(set) var selectedChannelCount: UInt32 = 64
   @Published private(set) var selectedBufferFrames: UInt32 = 256
   @Published private(set) var autoStartCapture = false
@@ -36,7 +37,7 @@ final class StatusModel: ObservableObject {
   private let stageboxController = StageboxIdentityController()
   private var captureSnapshot = CaptureControllerSnapshot()
   private var stageboxStatus = StageboxStatusModel()
-  private var pollTimer: Timer?
+  nonisolated(unsafe) private var pollTimer: Timer?
 
   init() {
     let settings = ManagerSettings.load()
@@ -45,6 +46,7 @@ final class StatusModel: ObservableObject {
       settings.selectedInterfaceID.isEmpty
       ? "No interface selected"
       : settings.selectedInterfaceID
+    selectedProtocolProfile = settings.protocolProfile
     selectedChannelCount = settings.channelCount.value
     selectedBufferFrames = settings.bufferFrames.value
     autoStartCapture = settings.autoStartCapture
@@ -69,6 +71,7 @@ final class StatusModel: ObservableObject {
 
   deinit {
     pollTimer?.invalidate()
+    stageboxController.stopAndJoin()
   }
 
   var ffiAvailability: String {
@@ -108,8 +111,46 @@ final class StatusModel: ObservableObject {
   }
 
   var sampleRateText: String {
-    let sampleRate = status.sampleRate > 0 ? status.sampleRate : ManagerSettings.nativeSampleRate
+    let sampleRate = status.sampleRate > 0 ? status.sampleRate : selectedProtocolProfile.sampleRate
     return "\(Int(sampleRate / 1000)) kHz"
+  }
+
+  var selectedProtocolText: String {
+    selectedProtocolProfile.displayName
+  }
+
+  var activeProtocolText: String {
+    activeProtocolProfile.displayName
+  }
+
+  var profileStatusText: String {
+    selectedProtocolProfile.statusText
+  }
+
+  var selectedSampleRateText: String {
+    "\(Int(selectedProtocolProfile.sampleRate / 1000)) kHz"
+  }
+
+  var inputChannelsText: String {
+    "\(activeInputChannelCount)"
+  }
+
+  var outputChannelsText: String {
+    "\(activeOutputChannelCount)"
+  }
+
+  var selectedInputChannelsText: String {
+    if selectedProtocolProfile == .aes67 {
+      return "\(selectedChannelCount)"
+    }
+    return "\(selectedProtocolProfile.inputChannelCount)"
+  }
+
+  var selectedOutputChannelsText: String {
+    if selectedProtocolProfile == .aes67 {
+      return "\(selectedChannelCount)"
+    }
+    return "\(selectedProtocolProfile.outputChannelCount)"
   }
 
   var channelsText: String {
@@ -129,11 +170,12 @@ final class StatusModel: ObservableObject {
   }
 
   var selectedLatencyText: String {
-    BufferFrameSetting(value: selectedBufferFrames).latencyText
+    BufferFrameSetting(value: selectedBufferFrames).latencyText(
+      sampleRate: selectedProtocolProfile.sampleRate)
   }
 
   var activeLatencyText: String {
-    BufferFrameSetting(value: activeBufferFrames).latencyText
+    BufferFrameSetting(value: activeBufferFrames).latencyText(sampleRate: activeSampleRate)
   }
 
   var encodingText: String {
@@ -151,8 +193,14 @@ final class StatusModel: ObservableObject {
     guard halBridge.statusAvailable else {
       return false
     }
-    return activeChannelCount != selectedChannelCount || activeBufferFrames != selectedBufferFrames
-      || Int(activeSampleRate.rounded()) != Int(ManagerSettings.nativeSampleRate)
+    return activeProtocolProfile != selectedProtocolProfile
+      || activeChannelCount != selectedChannelCount
+      || activeBufferFrames != selectedBufferFrames
+      || Int(activeSampleRate.rounded()) != Int(selectedProtocolProfile.sampleRate)
+  }
+
+  var protocolProfiles: [ProtocolProfile] {
+    ProtocolProfile.allCases
   }
 
   var channelCountSettings: [ChannelCountSetting] {
@@ -161,6 +209,10 @@ final class StatusModel: ObservableObject {
 
   var bufferFrameSettings: [BufferFrameSetting] {
     BufferFrameSetting.all
+  }
+
+  var isChannelCountSelectionDisabled: Bool {
+    selectedProtocolProfile == .aceClassic || isRunning
   }
 
   var captureState: String {
@@ -219,6 +271,10 @@ final class StatusModel: ObservableObject {
 
   var isInterfaceSelectionDisabled: Bool {
     isRunning || stageboxController.snapshot.state.isActive
+  }
+
+  var isStageboxProbeDisabled: Bool {
+    selectedProtocolProfile != .gigaAce
   }
 
   var selectedInterfaceDisplayName: String {
@@ -300,6 +356,90 @@ final class StatusModel: ObservableObject {
     "\(status.underrunCount)"
   }
 
+  var txPacketsText: String {
+    "\(captureSnapshot.txPacketCount)"
+  }
+
+  var txPacketRateText: String {
+    captureSnapshot.txPacketsPerSecond.formatted(.number.precision(.fractionLength(0)))
+  }
+
+  var txUnderrunsText: String {
+    "\(captureSnapshot.txUnderrunCount)"
+  }
+
+  var outputBridgeStatusText: String {
+    captureSnapshot.outputBridgeAvailable ? "Available" : "Unavailable"
+  }
+
+  var aceTransmitStatusText: String {
+    captureSnapshot.aceTransmitState.displayName
+  }
+
+  var observedAceFrameShapeText: String {
+    captureSnapshot.observedAceFrameShape?.displayText ?? "Waiting"
+  }
+
+  var aes67TransmitStatusText: String {
+    captureSnapshot.aes67TransmitState.displayName
+  }
+
+  var aes67SelectedStreamText: String {
+    captureSnapshot.aes67SelectedStream
+  }
+
+  var aes67DiscoverySourceText: String {
+    captureSnapshot.aes67DiscoverySource
+  }
+
+  var aes67PtpStatusText: String {
+    captureSnapshot.aes67PtpStatus
+  }
+
+  var aes67SapStateText: String {
+    captureSnapshot.aes67SapState
+  }
+
+  var aes67MdnsStateText: String {
+    captureSnapshot.aes67MdnsState
+  }
+
+  var aes67RtspStateText: String {
+    captureSnapshot.aes67RtspState
+  }
+
+  var aes67RtpLossText: String {
+    "\(captureSnapshot.aes67RtpLossCount)"
+  }
+
+  var aes67JitterText: String {
+    captureSnapshot.aes67RtpJitterSamples.formatted(.number.precision(.fractionLength(2)))
+  }
+
+  var aes67SequenceResetsText: String {
+    "\(captureSnapshot.aes67SequenceResetCount)"
+  }
+
+  var aes67UnsupportedStreamsText: String {
+    "\(captureSnapshot.aes67UnsupportedStreamCount)"
+  }
+
+  var aes67LatePacketsText: String {
+    "\(captureSnapshot.aes67LatePacketCount)"
+  }
+
+  var aes67DuplicatePacketsText: String {
+    "\(captureSnapshot.aes67DuplicatePacketCount)"
+  }
+
+  var aes67ReorderedPacketsText: String {
+    "\(captureSnapshot.aes67ReorderedPacketCount)"
+  }
+
+  var aes67ConcealedFramesText: String {
+    "\(captureSnapshot.aes67ConcealedFrameCount)"
+  }
+
   var overrunsText: String {
     "\(status.overrunCount)"
   }
@@ -309,6 +449,14 @@ final class StatusModel: ObservableObject {
       return captureError
     }
     return status.lastErrorCode == 0 ? "None" : "\(status.lastErrorCode)"
+  }
+
+  var lastDecodeErrorText: String {
+    captureSnapshot.lastDecodeError ?? "None"
+  }
+
+  var lastTxErrorText: String {
+    captureSnapshot.lastTxError ?? "None"
   }
 
   func toggleCapture() {
@@ -326,7 +474,34 @@ final class StatusModel: ObservableObject {
     persistSettings()
   }
 
+  func selectProtocolProfile(_ profile: ProtocolProfile) {
+    guard !isRunning else {
+      lastProbeError = "Stop capture before changing protocol"
+      return
+    }
+
+    if stageboxController.snapshot.state.isActive {
+      lastProbeError = "Stop stagebox probe before changing protocol"
+      return
+    }
+
+    selectedProtocolProfile = profile
+    if profile == .aceClassic {
+      selectedChannelCount = profile.inputChannelCount
+      stageboxController.stop()
+    } else if profile == .aes67 {
+      stageboxController.stop()
+    }
+    persistSettings()
+  }
+
   func selectChannelCount(_ channelCount: UInt32) {
+    guard selectedProtocolProfile != .aceClassic else {
+      selectedChannelCount = selectedProtocolProfile.inputChannelCount
+      persistSettings()
+      return
+    }
+
     let setting = ChannelCountSetting(value: channelCount)
     selectedChannelCount = setting.value
     persistSettings()
@@ -372,7 +547,12 @@ final class StatusModel: ObservableObject {
       return
     }
     captureController.start(
-      interfaceName: selectedInterfaceID, channelCount: captureBridgeChannelCount)
+      interfaceName: selectedInterfaceID,
+      profile: selectedProtocolProfile,
+      channelCount: captureBridgeChannelCount,
+      sourceIpAddress: selectedCaptureInterfaceIPv4,
+      sourceMacAddress: selectedCaptureInterface?.macAddress
+    )
     selectedInterface = selectedInterfaceID
     poll()
   }
@@ -387,6 +567,12 @@ final class StatusModel: ObservableObject {
   }
 
   func stageboxProbe() {
+    guard !isStageboxProbeDisabled else {
+      lastProbeError = "Stagebox probing is only available in GigaACE mode"
+      stageboxIdentification = "Disabled in \(selectedProtocolProfile.displayName) mode"
+      return
+    }
+
     if stageboxController.snapshot.state.isActive {
       stageboxController.stop()
       poll()
@@ -553,14 +739,19 @@ final class StatusModel: ObservableObject {
     }
 
     stageboxStatus = next
-    stageboxIdentification = stageboxStatus.state.displayName
+    stageboxIdentification =
+      isStageboxProbeDisabled
+      ? "Disabled in \(selectedProtocolProfile.displayName) mode" : stageboxStatus.state.displayName
     activeVariant = stageboxStatus.activeVariant?.displayName ?? "None"
     consoleResponseFrames = stageboxStatus.responseCount
     lastConsoleMAC = stageboxStatus.lastConsoleMAC ?? "None"
     allenHeathOUIDetected = stageboxStatus.allenHeathOUIDetected
     lastResponseAge = stageboxStatus.responseAgeText
     lastProbeError = stageboxStatus.lastError ?? "None"
-    safetyWarning = StageboxStatusModel.safetyWarning
+    safetyWarning =
+      isStageboxProbeDisabled
+      ? "\(selectedProtocolProfile.displayName) mode: stagebox probing disabled"
+      : StageboxStatusModel.safetyWarning
   }
 
   private func refreshInstallState() {
@@ -581,12 +772,36 @@ final class StatusModel: ObservableObject {
     captureInterfaces.first { $0.id == selectedInterfaceID }
   }
 
+  private var selectedCaptureInterfaceIPv4: String? {
+    selectedCaptureInterface?.addresses.first { address in
+      address.split(separator: ".").count == 4 && !address.contains(":")
+    }
+  }
+
   private var activeSampleRate: Double {
-    status.sampleRate > 0 ? status.sampleRate : ManagerSettings.nativeSampleRate
+    status.sampleRate > 0 ? status.sampleRate : selectedProtocolProfile.sampleRate
+  }
+
+  private var activeProtocolProfile: ProtocolProfile {
+    halBridge.statusAvailable ? status.protocolProfile : selectedProtocolProfile
   }
 
   private var activeChannelCount: UInt32 {
     status.channelCount > 0 ? status.channelCount : selectedChannelCount
+  }
+
+  private var activeInputChannelCount: UInt32 {
+    status.inputChannelCount > 0 ? status.inputChannelCount : activeChannelCount
+  }
+
+  private var activeOutputChannelCount: UInt32 {
+    if status.outputChannelCount > 0 {
+      return status.outputChannelCount
+    }
+    if activeProtocolProfile == .aes67 {
+      return selectedChannelCount
+    }
+    return activeProtocolProfile.outputChannelCount
   }
 
   private var activeBufferFrames: UInt32 {
@@ -594,12 +809,14 @@ final class StatusModel: ObservableObject {
   }
 
   private var captureBridgeChannelCount: UInt32 {
-    activeChannelCount
+    selectedProtocolProfile == .aceClassic
+      ? selectedProtocolProfile.inputChannelCount : selectedChannelCount
   }
 
   private var currentSettings: ManagerSettings {
     ManagerSettings(
       selectedInterfaceID: selectedInterfaceID,
+      protocolProfile: selectedProtocolProfile,
       channelCount: ChannelCountSetting(value: selectedChannelCount),
       bufferFrames: BufferFrameSetting(value: selectedBufferFrames),
       autoStartCapture: autoStartCapture
@@ -634,10 +851,15 @@ final class StatusModel: ObservableObject {
         "FFI: \(ffiAvailability)",
         "Settings apply state: \(settingsApplyStateText)",
         "Capture state: \(captureState)",
+        "Selected protocol: \(selectedProtocolProfile.diagnosticsName)",
+        "Active protocol: \(activeProtocolProfile.diagnosticsName)",
+        "Profile status: \(profileStatusText)",
         "Sample rate: \(sampleRateText)",
-        "Native sample rate: \(Int(ManagerSettings.nativeSampleRate / 1000)) kHz",
+        "Target sample rate: \(selectedSampleRateText)",
         "Pending channels: \(selectedChannelCountText)",
         "Active channels: \(channelsText)",
+        "Input channels: \(inputChannelsText)",
+        "Output channels: \(outputChannelsText)",
         "Pending buffer: \(selectedBufferFramesText)",
         "Active buffer: \(activeBufferFramesText)",
         "Pending latency: \(selectedLatencyText)",
@@ -646,11 +868,34 @@ final class StatusModel: ObservableObject {
         "Encoding: \(encodingText)",
         "Packets/sec: \(packetsPerSecondText)",
         "Decoded frames/sec: \(decodedFramesPerSecondText)",
+        "TX packets/sec: \(txPacketRateText)",
+        "TX packets: \(txPacketsText)",
+        "TX underruns: \(txUnderrunsText)",
+        "Output FIFO: \(outputBridgeStatusText)",
+        "ACE TX state: \(aceTransmitStatusText)",
+        "Observed ACE frame shape: \(observedAceFrameShapeText)",
+        "AES67 TX state: \(aes67TransmitStatusText)",
+        "AES67 selected stream: \(aes67SelectedStreamText)",
+        "AES67 discovery source: \(aes67DiscoverySourceText)",
+        "AES67 PTP: \(aes67PtpStatusText)",
+        "AES67 SAP: \(aes67SapStateText)",
+        "AES67 mDNS: \(aes67MdnsStateText)",
+        "AES67 RTSP: \(aes67RtspStateText)",
+        "AES67 RTP loss: \(aes67RtpLossText)",
+        "AES67 jitter: \(aes67JitterText)",
+        "AES67 sequence resets: \(aes67SequenceResetsText)",
+        "AES67 unsupported streams: \(aes67UnsupportedStreamsText)",
+        "AES67 late packets: \(aes67LatePacketsText)",
+        "AES67 duplicate packets: \(aes67DuplicatePacketsText)",
+        "AES67 reordered packets: \(aes67ReorderedPacketsText)",
+        "AES67 concealed frames: \(aes67ConcealedFramesText)",
         "Buffer fill estimate: \(fillEstimateText)",
         "Read index: \(readIndexText)",
         "Write index: \(writeIndexText)",
         "Underruns: \(underrunsText)",
         "Overruns: \(overrunsText)",
+        "Last decode error: \(lastDecodeErrorText)",
+        "Last TX error: \(lastTxErrorText)",
         "Last error: \(lastErrorText)",
       ],
       stageboxIdentification: [
@@ -687,7 +932,7 @@ extension EngineStatus {
   fileprivate static var empty: EngineStatus {
     EngineStatus(
       state: .stopped,
-      sampleRate: ManagerSettings.nativeSampleRate,
+      sampleRate: ProtocolProfile.gigaAce.sampleRate,
       channelCount: 64,
       capacityFrames: 256,
       readIndex: 0,
@@ -696,15 +941,19 @@ extension EngineStatus {
       decodedFrameCount: 0,
       underrunCount: 0,
       overrunCount: 0,
-      lastErrorCode: 0
+      lastErrorCode: 0,
+      protocolProfile: .gigaAce,
+      inputChannelCount: 64,
+      outputChannelCount: 0,
+      txPacketCount: 0,
+      txUnderrunCount: 0
     )
   }
 }
 
 struct ManagerSettings: Equatable {
-  static let nativeSampleRate = 96_000.0
-
   var selectedInterfaceID: String
+  var protocolProfile: ProtocolProfile
   var channelCount: ChannelCountSetting
   var bufferFrames: BufferFrameSetting
   var autoStartCapture: Bool
@@ -712,8 +961,10 @@ struct ManagerSettings: Equatable {
   static func load(defaults: UserDefaults = .standard) -> Self {
     let savedChannelCount = defaults.integer(forKey: Keys.channelCount)
     let savedBufferFrames = defaults.integer(forKey: Keys.bufferFrames)
+    let savedProtocol = defaults.integer(forKey: Keys.protocolProfile)
     return ManagerSettings(
       selectedInterfaceID: defaults.string(forKey: Keys.selectedInterfaceID) ?? "",
+      protocolProfile: ProtocolProfile(rawValue: Int32(savedProtocol)) ?? .gigaAce,
       channelCount: ChannelCountSetting(value: Self.unsigned(savedChannelCount)),
       bufferFrames: BufferFrameSetting(value: Self.unsigned(savedBufferFrames)),
       autoStartCapture: defaults.bool(forKey: Keys.autoStartCapture)
@@ -722,6 +973,7 @@ struct ManagerSettings: Equatable {
 
   func save(defaults: UserDefaults = .standard) {
     defaults.set(selectedInterfaceID, forKey: Keys.selectedInterfaceID)
+    defaults.set(Int(protocolProfile.rawValue), forKey: Keys.protocolProfile)
     defaults.set(Int(channelCount.value), forKey: Keys.channelCount)
     defaults.set(Int(bufferFrames.value), forKey: Keys.bufferFrames)
     defaults.set(autoStartCapture, forKey: Keys.autoStartCapture)
@@ -729,6 +981,7 @@ struct ManagerSettings: Equatable {
 
   private enum Keys {
     static let selectedInterfaceID = "OpenSoundcard.SelectedInterfaceID"
+    static let protocolProfile = "OpenSoundcard.ProtocolProfile"
     static let channelCount = "OpenSoundcard.ChannelCount"
     static let bufferFrames = "OpenSoundcard.BufferFrames"
     static let autoStartCapture = "OpenSoundcard.AutoStartCapture"
@@ -772,8 +1025,8 @@ struct BufferFrameSetting: Identifiable, Hashable {
     "\(value)"
   }
 
-  var latencyText: String {
-    let milliseconds = Double(value) * 1000.0 / ManagerSettings.nativeSampleRate
+  func latencyText(sampleRate: Double) -> String {
+    let milliseconds = Double(value) * 1000.0 / sampleRate
     return "\(milliseconds.formatted(.number.precision(.fractionLength(2)))) ms"
   }
 

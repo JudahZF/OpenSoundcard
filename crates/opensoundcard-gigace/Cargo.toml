@@ -6,4 +6,4 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-opensoundcard-core = { path = "../opensoundcard-core" }
+opensoundcard-allen-heath = { path = "../opensoundcard-allen-heath" }

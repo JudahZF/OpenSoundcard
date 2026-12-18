@@ -1,4 +1,75 @@
+import Darwin
 import Foundation
+
+enum OpenSoundcardIPC {
+  static let directoryPath = "/tmp/opensoundcard-\(getuid())"
+
+  static func url(_ name: String) -> URL {
+    URL(fileURLWithPath: directoryPath, isDirectory: true).appendingPathComponent(name)
+  }
+
+  static func openFifo(_ name: String, flags: Int32) -> Int32 {
+    guard let directory = openDirectory() else {
+      return -1
+    }
+    defer { Darwin.close(directory) }
+
+    let makeResult = name.withCString { mkfifoat(directory, $0, mode_t(S_IRUSR | S_IWUSR)) }
+    if makeResult != 0 && errno != EEXIST {
+      return -1
+    }
+    var status = stat()
+    let valid = name.withCString {
+      fstatat(directory, $0, &status, AT_SYMLINK_NOFOLLOW) == 0
+    }
+    guard valid, (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO),
+      status.st_uid == getuid()
+    else {
+      return -1
+    }
+    let fd = name.withCString {
+      openat(directory, $0, flags | O_CLOEXEC | O_NOFOLLOW)
+    }
+    guard fd >= 0, fstat(fd, &status) == 0,
+      (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO), status.st_uid == getuid()
+    else {
+      if fd >= 0 { Darwin.close(fd) }
+      return -1
+    }
+    if flags & O_ACCMODE != O_RDONLY, osc_manager_set_nosigpipe(fd) != 0 {
+      Darwin.close(fd)
+      return -1
+    }
+    return fd
+  }
+
+  @discardableResult
+  static func ensureDirectory() -> Bool {
+    if mkdir(directoryPath, mode_t(S_IRWXU)) != 0 && errno != EEXIST {
+      return false
+    }
+    guard let fd = openDirectory() else {
+      return false
+    }
+    Darwin.close(fd)
+    return true
+  }
+
+  private static func openDirectory() -> Int32? {
+    let fd = Darwin.open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else {
+      return nil
+    }
+    var status = stat()
+    guard fstat(fd, &status) == 0, (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+      status.st_uid == getuid(), status.st_mode & 0o777 == 0o700
+    else {
+      Darwin.close(fd)
+      return nil
+    }
+    return fd
+  }
+}
 
 struct EngineStatus {
   var state: OscEngineState
@@ -12,6 +83,11 @@ struct EngineStatus {
   var underrunCount: UInt64
   var overrunCount: UInt64
   var lastErrorCode: Int32
+  var protocolProfile: ProtocolProfile
+  var inputChannelCount: UInt32
+  var outputChannelCount: UInt32
+  var txPacketCount: UInt64
+  var txUnderrunCount: UInt64
 }
 
 enum OscEngineState: Int32 {
@@ -37,54 +113,266 @@ enum OscEngineState: Int32 {
   }
 }
 
-struct OscStatusSnapshot {
-  var state: Int32 = 0
-  var sampleRate: Double = 0
-  var channelCount: UInt32 = 0
-  var capacityFrames: UInt32 = 0
-  var readIndex: UInt64 = 0
-  var writeIndex: UInt64 = 0
-  var packetCount: UInt64 = 0
-  var decodedFrameCount: UInt64 = 0
-  var underrunCount: UInt64 = 0
-  var overrunCount: UInt64 = 0
-  var lastErrorCode: Int32 = 0
+enum ProtocolProfile: Int32, CaseIterable, Identifiable {
+  case gigaAce = 0
+  case aceClassic = 1
+  case aes67 = 2
 
+  var id: Int32 {
+    rawValue
+  }
+
+  var displayName: String {
+    switch self {
+    case .gigaAce:
+      "GigaACE"
+    case .aceClassic:
+      "ACE"
+    case .aes67:
+      "AES67"
+    }
+  }
+
+  var diagnosticsName: String {
+    switch self {
+    case .gigaAce:
+      "GigaACE"
+    case .aceClassic:
+      "ACE Classic"
+    case .aes67:
+      "AES67"
+    }
+  }
+
+  var sampleRate: Double {
+    switch self {
+    case .gigaAce:
+      96_000
+    case .aceClassic, .aes67:
+      48_000
+    }
+  }
+
+  var inputChannelCount: UInt32 {
+    64
+  }
+
+  var outputChannelCount: UInt32 {
+    switch self {
+    case .gigaAce:
+      0
+    case .aceClassic:
+      64
+    case .aes67:
+      64
+    }
+  }
+
+  var supportsTransmit: Bool {
+    self == .aceClassic || self == .aes67
+  }
+
+  var statusText: String {
+    switch self {
+    case .gigaAce:
+      "RX only"
+    case .aceClassic:
+      "Experimental TX/RX"
+    case .aes67:
+      "Full TX/RX"
+    }
+  }
+}
+
+extension OscProtocolResult {
+  static let ok = Ok
+  static let unsupportedProfile = UnsupportedProfile
+  static let frameTooShort = FrameTooShort
+  static let nonBroadcastDestination = NonBroadcastDestination
+  static let unsupportedFrameShape = UnsupportedFrameShape
+  static let outputBufferTooSmall = OutputBufferTooSmall
+  static let invalidArgument = InvalidArgument
+
+  var displayName: String {
+    switch self {
+    case .ok: "OK"
+    case .unsupportedProfile: "Unsupported profile"
+    case .frameTooShort: "Frame too short"
+    case .nonBroadcastDestination: "Non-broadcast destination"
+    case .unsupportedFrameShape: "Unsupported frame shape"
+    case .outputBufferTooSmall: "Output buffer too small"
+    case .invalidArgument: "Invalid argument"
+    default: "Unknown result"
+    }
+  }
+}
+
+enum Aes67Encoding: UInt32 {
+  case l16 = 16
+  case l24 = 24
+  case l32 = 32
+}
+
+extension OscProtocolFrameInfo {
+  var channelCount: UInt32 { channel_count }
+  var frameLen: UInt32 { frame_len }
+  var vlanTci: UInt16 { vlan_tci }
+}
+
+extension OscAes67StreamConfig {
+  var channelCount: UInt32 {
+    get { channel_count }
+    set { channel_count = newValue }
+  }
+  var samplesPerPacket: UInt32 {
+    get { samples_per_packet }
+    set { samples_per_packet = newValue }
+  }
+  var payloadType: UInt32 {
+    get { payload_type }
+    set { payload_type = newValue }
+  }
+  var srcIp: UInt32 {
+    get { src_ip }
+    set { src_ip = newValue }
+  }
+  var dstIp: UInt32 {
+    get { dst_ip }
+    set { dst_ip = newValue }
+  }
+  var srcPort: UInt16 {
+    get { src_port }
+    set { src_port = newValue }
+  }
+  var dstPort: UInt16 {
+    get { dst_port }
+    set { dst_port = newValue }
+  }
+  var vlanTci: UInt16 {
+    get { vlan_tci }
+    set { vlan_tci = newValue }
+  }
+}
+
+extension OscAes67PacketInfo {
+  var channelCount: UInt32 { channel_count }
+  var frameCount: UInt32 { frame_count }
+}
+
+extension OscAes67ControlSnapshot {
+  var discoverySource: UInt32 { discovery_source }
+  var sapState: UInt32 { sap_state }
+  var mdnsState: UInt32 { mdns_state }
+  var rtspState: UInt32 { rtsp_state }
+  var ptpDomain: UInt32 { ptp_domain }
+  var ptpGrandmasterIdentity: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) {
+    ptp_grandmaster_identity
+  }
+  var ptpAnnounceCount: UInt64 { ptp_announce_count }
+  var ptpSyncCount: UInt64 { ptp_sync_count }
+  var rtpLossCount: UInt64 { rtp_loss_count }
+  var rtpSequenceResetCount: UInt64 { rtp_sequence_reset_count }
+  var rtpJitterSamples: Double { rtp_jitter_samples }
+  var txMulticastIp: UInt32 { tx_multicast_ip }
+  var txPort: UInt16 { tx_port }
+}
+
+extension OscAes67DiscoveredStream {
+  var sessionName:
+    (
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+    )
+  { session_name }
+  var dstIp: UInt32 { dst_ip }
+  var dstPort: UInt16 { dst_port }
+  var payloadType: UInt32 { payload_type }
+  var channelCount: UInt32 { channel_count }
+  var samplesPerPacket: UInt32 { samples_per_packet }
+}
+
+extension OscStatusSnapshot {
   static var hasExpectedLayout: Bool {
-    MemoryLayout<OscStatusSnapshot>.stride == 80
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.state) == 0
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.sampleRate) == 8
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.channelCount) == 16
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.capacityFrames) == 20
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.readIndex) == 24
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.writeIndex) == 32
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.packetCount) == 40
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.decodedFrameCount) == 48
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.underrunCount) == 56
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.overrunCount) == 64
-      && MemoryLayout<OscStatusSnapshot>.offset(of: \.lastErrorCode) == 72
+    MemoryLayout<OscStatusSnapshot>.stride == 104
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.struct_size) == 0
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.state) == 4
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.sample_rate) == 8
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.channel_count) == 16
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.capacity_frames) == 20
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.read_index) == 24
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.write_index) == 32
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.packet_count) == 40
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.decoded_frame_count) == 48
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.underrun_count) == 56
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.overrun_count) == 64
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.last_error_code) == 72
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.protocol_profile) == 76
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.input_channel_count) == 80
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.output_channel_count) == 84
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.tx_packet_count) == 88
+      && MemoryLayout<OscStatusSnapshot>.offset(of: \.tx_underrun_count) == 96
   }
 
   var engineStatus: EngineStatus {
     EngineStatus(
-      state: OscEngineState(rawValue: state) ?? .error,
-      sampleRate: sampleRate,
-      channelCount: channelCount,
-      capacityFrames: capacityFrames,
-      readIndex: readIndex,
-      writeIndex: writeIndex,
-      packetCount: packetCount,
-      decodedFrameCount: decodedFrameCount,
-      underrunCount: underrunCount,
-      overrunCount: overrunCount,
-      lastErrorCode: lastErrorCode
+      state: OscEngineState(rawValue: Int32(state.rawValue)) ?? .error,
+      sampleRate: sample_rate,
+      channelCount: channel_count,
+      capacityFrames: capacity_frames,
+      readIndex: read_index,
+      writeIndex: write_index,
+      packetCount: packet_count,
+      decodedFrameCount: decoded_frame_count,
+      underrunCount: underrun_count,
+      overrunCount: overrun_count,
+      lastErrorCode: last_error_code,
+      protocolProfile: ProtocolProfile(rawValue: Int32(protocol_profile.rawValue)) ?? .gigaAce,
+      inputChannelCount: input_channel_count,
+      outputChannelCount: output_channel_count,
+      txPacketCount: tx_packet_count,
+      txUnderrunCount: tx_underrun_count
     )
   }
 }
 
+enum OpenSoundcardFFISmokeTest {
+  static func run() -> Bool {
+    var tx = OscProtocolTxConfig()
+    var stream = OscAes67StreamConfig()
+    var control = OscAes67ControlConfig()
+    tx.struct_size = UInt32(MemoryLayout.size(ofValue: tx))
+    stream.struct_size = UInt32(MemoryLayout.size(ofValue: stream))
+    control.struct_size = UInt32(MemoryLayout.size(ofValue: control))
+    _ = OscProtocolFrameInfo()
+    _ = OscStageboxIdentityVariant()
+    _ = OscStageboxConsoleResponse()
+    _ = OscAes67PacketInfo()
+    _ = OscAes67ControlSnapshot()
+    _ = OscAes67DiscoveredStream()
+    _ = OscStatusSnapshot()
+    return osc_abi_version() == OSC_ABI_VERSION
+      && MemoryLayout<OscProtocolFrameInfo>.size == 28
+      && MemoryLayout<OscProtocolTxConfig>.size == 36
+      && MemoryLayout<OscStageboxIdentityVariant>.size == 64
+      && MemoryLayout<OscStageboxConsoleResponse>.size == 12
+      && MemoryLayout<OscAes67StreamConfig>.size == 56
+      && MemoryLayout<OscAes67PacketInfo>.size == 64
+      && MemoryLayout<OscAes67ControlConfig>.size == 84
+      && MemoryLayout<OscAes67ControlSnapshot>.size == 112
+      && MemoryLayout<OscAes67DiscoveredStream>.size == 128
+      && OscStatusSnapshot.hasExpectedLayout
+  }
+}
+
 final class OpenSoundcardHALBridge {
-  private let controlURL = URL(fileURLWithPath: "/tmp/opensoundcard_manager_control")
-  private let statusURL = URL(fileURLWithPath: "/tmp/opensoundcard_manager_status")
+  private let controlURL = OpenSoundcardIPC.url("manager_control")
+  private let statusURL = OpenSoundcardIPC.url("manager_status")
 
   var statusAvailable: Bool {
     FileManager.default.fileExists(atPath: statusURL.path)
@@ -95,9 +383,13 @@ final class OpenSoundcardHALBridge {
   }
 
   func writeRuntimeConfig(settings: ManagerSettings, demoToneEnabled: Bool) {
+    guard OpenSoundcardIPC.ensureDirectory() else {
+      return
+    }
     let value = """
       demo_tone_enabled=\(demoToneEnabled ? 1 : 0)
-      sample_rate=\(Int(ManagerSettings.nativeSampleRate))
+      protocol_profile=\(settings.protocolProfile.rawValue)
+      sample_rate=\(Int(settings.protocolProfile.sampleRate))
       channel_count=\(settings.channelCount.value)
       buffer_frames=\(settings.bufferFrames.value)
       auto_start_capture=\(settings.autoStartCapture ? 1 : 0)
@@ -110,7 +402,7 @@ final class OpenSoundcardHALBridge {
   }
 
   func status() -> EngineStatus? {
-    guard OscStatusSnapshot.hasExpectedLayout,
+    guard osc_abi_version() == OSC_ABI_VERSION, OscStatusSnapshot.hasExpectedLayout,
       let data = try? Data(contentsOf: statusURL),
       data.count >= MemoryLayout<OscStatusSnapshot>.stride
     else {
@@ -121,6 +413,7 @@ final class OpenSoundcardHALBridge {
     _ = withUnsafeMutableBytes(of: &snapshot) { destination in
       data.copyBytes(to: destination)
     }
+    guard snapshot.struct_size >= MemoryLayout<OscStatusSnapshot>.size else { return nil }
     return snapshot.engineStatus
   }
 }

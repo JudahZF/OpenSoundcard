@@ -1,6 +1,7 @@
 use std::{error::Error, fmt};
 
 const BROADCAST_MAC: [u8; 6] = [0xff; 6];
+pub const GIGAACE_ETHERTYPE: u16 = 0x04ee;
 const COUNTER_OFFSET: usize = 19;
 const STREAM_TYPE_OFFSET: usize = 20;
 const AUDIO_BASE_OFFSET: usize = 24;
@@ -23,6 +24,7 @@ pub struct DecodedGigaAceFrame {
 pub enum DecodeError {
     FrameTooShort { len: usize, min_len: usize },
     NonBroadcastDestination { dst_mac: [u8; 6] },
+    IncorrectEthertype { ethertype: u16 },
 }
 
 impl fmt::Display for DecodeError {
@@ -39,6 +41,9 @@ impl fmt::Display for DecodeError {
                     f,
                     "GigaACE frame destination is not broadcast: {dst_mac:02x?}"
                 )
+            }
+            Self::IncorrectEthertype { ethertype } => {
+                write!(f, "unexpected GigaACE EtherType 0x{ethertype:04x}")
             }
         }
     }
@@ -62,6 +67,9 @@ pub fn decode_frame(frame: &[u8], max_channels: usize) -> Result<DecodedGigaAceF
 
     if dst_mac != BROADCAST_MAC {
         return Err(DecodeError::NonBroadcastDestination { dst_mac });
+    }
+    if ethertype != GIGAACE_ETHERTYPE {
+        return Err(DecodeError::IncorrectEthertype { ethertype });
     }
 
     let available_audio = frame.len().saturating_sub(AUDIO_BASE_OFFSET);
@@ -198,6 +206,16 @@ mod tests {
             DecodeError::NonBroadcastDestination {
                 dst_mac: [0x00, 0xff, 0xff, 0xff, 0xff, 0xff],
             }
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_unrelated_broadcast_ethertype() {
+        let frame = synthetic_frame(0x0806, 0, 0x02, &[0]);
+
+        assert_eq!(
+            decode_frame(&frame, 64),
+            Err(DecodeError::IncorrectEthertype { ethertype: 0x0806 })
         );
     }
 

@@ -23,8 +23,9 @@ struct StageboxProbeSnapshot {
   var lastError: String?
 }
 
-final class StageboxIdentityController {
+final class StageboxIdentityController: @unchecked Sendable {
   private let queue = DispatchQueue(label: "org.opensoundcard.manager.stagebox-identity")
+  private let workers = DispatchGroup()
   private var current = StageboxProbeSnapshot()
   private var activeRunID: UUID?
   private var cancelledRunIDs: Set<UUID> = []
@@ -54,7 +55,9 @@ final class StageboxIdentityController {
         endsAt: now.addingTimeInterval(boundedDuration)
       )
 
+      self.workers.enter()
       DispatchQueue.global(qos: .userInitiated).async {
+        defer { self.workers.leave() }
         self.transmitLoop(
           runID: runID,
           interfaceName: interfaceName,
@@ -76,6 +79,11 @@ final class StageboxIdentityController {
     }
   }
 
+  func stopAndJoin() {
+    stop()
+    workers.wait()
+  }
+
   private func transmitLoop(
     runID: UUID,
     interfaceName: String,
@@ -85,22 +93,29 @@ final class StageboxIdentityController {
     do {
       let frame = try Self.identityFrame(for: variant)
       let pcap = try PcapLibrary.shared.openLive(interfaceName: interfaceName)
-      let deadline = Date().addingTimeInterval(duration)
-      let sleepMicros = max(1, UInt32((1_000_000 / max(variant.packetRate, 1)).rounded()))
+      let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(duration * 1_000_000_000)
+      var pacer = MonotonicPacketPacer(packetsPerSecond: variant.packetRate)
+      var transmittedFrames: UInt64 = 0
+      var packetsUntilCancellationCheck = 0
+      var lastPublish = DispatchTime.now().uptimeNanoseconds
 
       setRunTransmitting(runID)
 
       do {
-        while Date() < deadline, !stopRequested(runID) {
-          try PcapLibrary.shared.inject(handle: pcap, frame: frame)
-          queue.async {
-            guard self.activeRunID == runID else {
-              return
-            }
-
-            self.current.transmittedFrames += 1
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+          if packetsUntilCancellationCheck == 0 {
+            if stopRequested(runID) { break }
+            packetsUntilCancellationCheck = 256
           }
-          usleep(sleepMicros)
+          packetsUntilCancellationCheck -= 1
+          try PcapLibrary.shared.inject(handle: pcap, frame: frame)
+          transmittedFrames += 1
+          let now = DispatchTime.now().uptimeNanoseconds
+          if now &- lastPublish >= 100_000_000 {
+            publishTransmittedFrames(transmittedFrames, runID: runID)
+            lastPublish = now
+          }
+          pacer.waitForNextDeadline()
         }
       } catch {
         try? PcapLibrary.shared.close(pcap)
@@ -109,6 +124,7 @@ final class StageboxIdentityController {
       }
 
       try? PcapLibrary.shared.close(pcap)
+      publishTransmittedFrames(transmittedFrames, runID: runID)
       finishRun(runID)
     } catch {
       failRun(runID, error: error)
@@ -128,6 +144,13 @@ final class StageboxIdentityController {
       }
 
       self.current.state = .transmitting
+    }
+  }
+
+  private func publishTransmittedFrames(_ count: UInt64, runID: UUID) {
+    queue.async {
+      guard self.activeRunID == runID else { return }
+      self.current.transmittedFrames = count
     }
   }
 
@@ -160,47 +183,23 @@ final class StageboxIdentityController {
   }
 
   private static func identityFrame(for variant: StageboxIdentityVariant) throws -> Data {
-    guard let spec = FrameSpec.specs[variant.id] else {
-      throw StageboxProbeError.unknownVariant
-    }
-
     var frame = [UInt8](repeating: 0, count: variant.frameLength)
-    frame[0 ..< 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
-    frame[6 ..< 12] = [0x00, 0x04, 0xC4, 0x06, 0xCF, 0xE8]
-    frame[12] = UInt8((variant.ethertype >> 8) & 0xFF)
-    frame[13] = UInt8(variant.ethertype & 0xFF)
-    frame[14 ..< 19] = ArraySlice(spec.header)
-    frame[19] = 0
-    frame[20] = variant.streamType
-
-    if spec.shortIdentity && frame.count >= 52 {
-      frame[24 ..< 28] = ArraySlice([0x47, 0x41, 0x43, 0x45])
-      frame[28 ..< 36] = ArraySlice([0x01, 0x48, 0x00, 0x40, 0x00, 0x01, 0x77, 0x00])
-      frame[36 ..< 42] = ArraySlice([0x47, 0x58, 0x34, 0x38, 0x31, 0x36])
+    var frameLength: UInt = 0
+    let result = frame.withUnsafeMutableBufferPointer {
+      osc_stagebox_build_identity_frame(
+        UInt32(variant.id), $0.baseAddress, UInt($0.count), &frameLength)
     }
-
-    return Data(frame)
+    guard result == .ok else { throw StageboxProbeError.buildFailed(result.displayName) }
+    return Data(frame.prefix(Int(frameLength)))
   }
 }
 
 private enum StageboxProbeError: LocalizedError {
-  case unknownVariant
+  case buildFailed(String)
 
   var errorDescription: String? {
-    "Unknown stagebox identity variant"
+    switch self {
+    case .buildFailed(let message): "Unable to build stagebox identity frame: \(message)"
+    }
   }
-}
-
-private struct FrameSpec {
-  let header: [UInt8]
-  let shortIdentity: Bool
-
-  static let specs: [UInt8: FrameSpec] = [
-    0: FrameSpec(header: [0x00, 0x0A, 0x04, 0xEA, 0x00], shortIdentity: false),
-    1: FrameSpec(header: [0x00, 0x0A, 0x04, 0xEA, 0x00], shortIdentity: false),
-    2: FrameSpec(header: [0x00, 0x00, 0x04, 0xEA, 0x00], shortIdentity: false),
-    3: FrameSpec(header: [0x00, 0x0A, 0x04, 0xEA, 0x00], shortIdentity: false),
-    4: FrameSpec(header: [0x00, 0x00, 0x00, 0x00, 0x00], shortIdentity: false),
-    5: FrameSpec(header: [0x00, 0x00, 0x00, 0x00, 0x00], shortIdentity: true),
-  ]
 }

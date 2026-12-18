@@ -188,6 +188,7 @@ build_manager_app_if_present() {
 	local project
 	local scheme
 	local destination
+	local default_destination
 	project="$(command find "$REPO_ROOT/platform/macos" \
 		-maxdepth 4 \
 		-name "*.xcodeproj" \
@@ -200,7 +201,12 @@ build_manager_app_if_present() {
 	fi
 
 	scheme="${OSC_MANAGER_SCHEME:-$(basename "$project" .xcodeproj)}"
-	destination="${OSC_MANAGER_DESTINATION:-generic/platform=macOS}"
+	if [[ "$(uname -s)" == "Darwin" ]]; then
+		default_destination="platform=macOS,arch=$(uname -m)"
+	else
+		default_destination="generic/platform=macOS"
+	fi
+	destination="${OSC_MANAGER_DESTINATION:-$default_destination}"
 	echo "Building manager app from Xcode project: $project"
 	host_xcodebuild \
 		-project "$project" \
@@ -208,6 +214,10 @@ build_manager_app_if_present() {
 		-destination "$destination" \
 		-configuration Release \
 		-derivedDataPath "$BUILD_ROOT/DerivedData" \
+		SWIFT_STRICT_CONCURRENCY="${SWIFT_STRICT_CONCURRENCY:-complete}" \
+		SWIFT_TREAT_WARNINGS_AS_ERRORS="${SWIFT_TREAT_WARNINGS_AS_ERRORS:-YES}" \
+		GCC_TREAT_WARNINGS_AS_ERRORS="${GCC_TREAT_WARNINGS_AS_ERRORS:-YES}" \
+		CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" \
 		-quiet \
 		build
 }

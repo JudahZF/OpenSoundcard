@@ -24,11 +24,13 @@ struct InstallScriptPath: Identifiable, Hashable {
 }
 
 struct DeviceInstallState {
-  static let deviceName = "OpenSoundcard GigaACE"
+  static let deviceName = "OpenSoundcard A&H"
+  static let legacyDeviceName = "OpenSoundcard GigaACE"
 
   var installedPlugins: [InstalledHALPlugin]
   var expectedVersion: String
   var deviceVisible: Bool
+  var legacyDeviceVisible: Bool
   var scriptPaths: [InstallScriptPath]
 
   static var empty: DeviceInstallState {
@@ -36,6 +38,7 @@ struct DeviceInstallState {
       installedPlugins: [],
       expectedVersion: "Unknown",
       deviceVisible: false,
+      legacyDeviceVisible: false,
       scriptPaths: []
     )
   }
@@ -53,7 +56,13 @@ struct DeviceInstallState {
   }
 
   var deviceStatusText: String {
-    deviceVisible ? "Loaded" : "Missing"
+    if deviceVisible {
+      return "Loaded"
+    }
+    if legacyDeviceVisible {
+      return "Legacy GigaACE loaded - reinstall/restart"
+    }
+    return "Missing"
   }
 
   var installedPathText: String {
@@ -69,7 +78,8 @@ struct DeviceInstallState {
       return "Not installed"
     }
 
-    return installedPlugins
+    return
+      installedPlugins
       .map { "\($0.displayVersion) at \($0.url.lastPathComponent)" }
       .joined(separator: "\n")
   }
@@ -87,6 +97,10 @@ struct DeviceInstallState {
   var restartRecommendation: String? {
     guard pluginInstalled, !deviceVisible else {
       return nil
+    }
+
+    if legacyDeviceVisible {
+      return "Legacy OpenSoundcard GigaACE device is still loaded. Reinstall and restart CoreAudio."
     }
 
     if let restartScript = scriptPaths.first(where: { $0.label == "Restart CoreAudio" }) {
@@ -113,6 +127,7 @@ final class DeviceInstallController {
       installedPlugins: installedPlugins(),
       expectedVersion: expectedVersion,
       deviceVisible: isOpenSoundcardDeviceVisible(),
+      legacyDeviceVisible: isLegacyOpenSoundcardDeviceVisible(),
       scriptPaths: scriptPaths(repositoryRoot: repositoryRoot)
     )
   }
@@ -137,8 +152,8 @@ final class DeviceInstallController {
 
   private func bundleVersion(at url: URL) -> String? {
     if let bundle = Bundle(url: url),
-       let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-       !version.isEmpty
+      let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+      !version.isEmpty
     {
       return version
     }
@@ -179,6 +194,14 @@ final class DeviceInstallController {
   }
 
   private func isOpenSoundcardDeviceVisible() -> Bool {
+    isDeviceVisible(named: DeviceInstallState.deviceName)
+  }
+
+  private func isLegacyOpenSoundcardDeviceVisible() -> Bool {
+    isDeviceVisible(named: DeviceInstallState.legacyDeviceName)
+  }
+
+  private func isDeviceVisible(named expectedName: String) -> Bool {
     var address = AudioObjectPropertyAddress(
       mSelector: kAudioHardwarePropertyDevices,
       mScope: kAudioObjectPropertyScopeGlobal,
@@ -215,7 +238,7 @@ final class DeviceInstallController {
     }
 
     return devices.contains { deviceID in
-      coreAudioDeviceName(deviceID) == DeviceInstallState.deviceName
+      coreAudioDeviceName(deviceID) == expectedName
     }
   }
 

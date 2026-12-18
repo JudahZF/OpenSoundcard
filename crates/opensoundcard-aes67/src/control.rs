@@ -1,0 +1,1093 @@
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::mdns::{BrowseEvent, Responder, Service};
+use crate::packet::{self, UdpFrameConfig};
+use crate::pcm::{self, Encoding};
+use crate::ptp::{PtpStatus, PtpTracker};
+use crate::rtp::{self, RtpBuildConfig};
+use crate::rtsp::{self, SessionTarget, Sessions};
+use crate::sap::{SapKind, SapListener, SapPacket, SapSender, SAP_GROUP, SAP_PORT};
+use crate::sdp::AudioStream;
+
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
+const LISTEN_TICK: Duration = Duration::from_millis(500);
+const DISCOVERY_STALE_AFTER: Duration = Duration::from_secs(90);
+const RTP_JITTER_ALPHA: f64 = 1.0 / 16.0;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DiscoverySource {
+    #[default]
+    None = 0,
+    Sap = 1,
+    MdnsRtsp = 2,
+    ObservedRtp = 4,
+}
+
+impl DiscoverySource {
+    pub fn bits(self) -> u32 {
+        self as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamConfig {
+    pub encoding: Encoding,
+    pub channel_count: u8,
+    pub samples_per_packet: u16,
+    pub payload_type: u8,
+    pub ssrc: u32,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    pub src_mac: [u8; 6],
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub vlan_tci: Option<u16>,
+    pub ttl: u8,
+}
+
+impl StreamConfig {
+    pub fn default_tx(src_mac: [u8; 6], src_ip: Ipv4Addr, channel_count: u8) -> Self {
+        Self {
+            encoding: Encoding::L24,
+            channel_count: channel_count.clamp(1, crate::MAX_CHANNELS),
+            samples_per_packet: crate::DEFAULT_SAMPLES_PER_PACKET,
+            payload_type: crate::DEFAULT_PAYLOAD_TYPE,
+            ssrc: default_ssrc(src_mac, src_ip),
+            sequence_number: 0,
+            timestamp: 0,
+            src_mac,
+            src_ip,
+            dst_ip: crate::DEFAULT_MULTICAST_IP,
+            src_port: crate::DEFAULT_RTP_PORT,
+            dst_port: crate::DEFAULT_RTP_PORT,
+            vlan_tci: None,
+            ttl: 32,
+        }
+    }
+
+    pub fn from_audio_stream(stream: &AudioStream, src_mac: [u8; 6], ssrc: u32) -> Self {
+        Self {
+            encoding: stream.encoding,
+            channel_count: stream.channels.clamp(1, crate::MAX_CHANNELS),
+            samples_per_packet: stream.samples_per_packet(),
+            payload_type: stream.payload_type,
+            ssrc,
+            sequence_number: 0,
+            timestamp: stream.sync_time.unwrap_or(0),
+            src_mac,
+            src_ip: stream.origin_addr,
+            dst_ip: stream.dst_addr,
+            src_port: stream.dst_port,
+            dst_port: stream.dst_port,
+            vlan_tci: None,
+            ttl: stream.ttl,
+        }
+    }
+
+    pub fn fit_to_mtu(&mut self, mtu: usize) -> Result<(), ControlError> {
+        self.samples_per_packet = select_samples_per_packet(
+            mtu,
+            self.vlan_tci.is_some(),
+            self.encoding,
+            self.channel_count,
+        )?;
+        Ok(())
+    }
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self::default_tx([0x02, 0x4f, 0x53, 0x43, 0, 1], Ipv4Addr::UNSPECIFIED, 2)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketInfo {
+    pub sample_rate: u32,
+    pub channel_count: u8,
+    pub frame_count: u16,
+    pub encoding: Encoding,
+    pub payload_type: u8,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub packet_len: usize,
+    pub rtp_payload_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoveredStream {
+    pub session_name: String,
+    pub source_ip: Ipv4Addr,
+    pub stream: AudioStream,
+    pub discovery_sources: u32,
+    pub last_seen: Instant,
+    pub ssrc: u32,
+}
+
+impl DiscoveredStream {
+    pub fn stream_config(&self, src_mac: [u8; 6]) -> StreamConfig {
+        StreamConfig::from_audio_stream(&self.stream, src_mac, self.ssrc)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlConfig {
+    pub interface_ip: Ipv4Addr,
+    pub interface_mac: [u8; 6],
+    pub channel_count: u8,
+    pub tx_stream: StreamConfig,
+    pub rtsp_port: u16,
+    pub enable_sap: bool,
+    pub enable_mdns: bool,
+    pub enable_rtsp: bool,
+}
+
+impl ControlConfig {
+    pub fn new(interface_ip: Ipv4Addr, interface_mac: [u8; 6], channel_count: u8) -> Self {
+        Self {
+            interface_ip,
+            interface_mac,
+            channel_count: channel_count.clamp(1, crate::MAX_CHANNELS),
+            tx_stream: StreamConfig::default_tx(interface_mac, interface_ip, channel_count),
+            rtsp_port: 8554,
+            enable_sap: true,
+            enable_mdns: true,
+            enable_rtsp: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ControlSnapshot {
+    pub running: bool,
+    pub selected_stream: Option<DiscoveredStream>,
+    pub discovered_count: usize,
+    pub discovery_source: DiscoverySource,
+    pub sap_running: bool,
+    pub mdns_running: bool,
+    pub rtsp_running: bool,
+    pub ptp: PtpStatus,
+    pub rtp_loss_count: u64,
+    pub rtp_sequence_reset_count: u64,
+    pub rtp_timestamp_jump_count: u64,
+    pub rtp_jitter_samples: f64,
+    pub tx_stream: StreamConfig,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlError {
+    #[error("packet error: {0}")]
+    Packet(#[from] packet::PacketError),
+    #[error("RTP error: {0}")]
+    Rtp(#[from] rtp::RtpError),
+    #[error("PCM error: {0}")]
+    Pcm(#[from] pcm::PcmError),
+    #[error("stream does not match selected AES67 config")]
+    StreamMismatch,
+    #[error("unsupported AES67 packet")]
+    Unsupported,
+    #[error("AES67 frame needs {required} bytes but interface MTU is {mtu}")]
+    MtuTooSmall { mtu: usize, required: usize },
+}
+
+pub struct Control {
+    config: ControlConfig,
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+#[derive(Clone, Debug)]
+struct State {
+    running: bool,
+    sap_running: bool,
+    mdns_running: bool,
+    rtsp_running: bool,
+    discovered_by_flow: HashMap<(Ipv4Addr, u16), DiscoveredStream>,
+    observed_fallback: Option<DiscoveredStream>,
+    ptp: PtpTracker,
+    rtp_health: RtpHealth,
+    tx_stream: StreamConfig,
+    local_sdp: String,
+}
+
+impl State {
+    fn new(config: &ControlConfig) -> Self {
+        let local_sdp = local_audio_stream(config).to_sdp();
+        Self {
+            running: false,
+            sap_running: false,
+            mdns_running: false,
+            rtsp_running: false,
+            discovered_by_flow: HashMap::new(),
+            observed_fallback: None,
+            ptp: PtpTracker::default(),
+            rtp_health: RtpHealth::default(),
+            tx_stream: config.tx_stream,
+            local_sdp,
+        }
+    }
+
+    fn upsert(&mut self, stream: AudioStream, source_ip: Ipv4Addr, source: DiscoverySource) {
+        let key = (stream.dst_addr, stream.dst_port);
+        let entry = self
+            .discovered_by_flow
+            .entry(key)
+            .or_insert_with(|| DiscoveredStream {
+                session_name: stream.session_name.clone(),
+                source_ip,
+                stream: stream.clone(),
+                discovery_sources: 0,
+                last_seen: Instant::now(),
+                ssrc: 0,
+            });
+        entry.session_name = stream.session_name.clone();
+        entry.source_ip = source_ip;
+        entry.stream = stream;
+        entry.discovery_sources |= source.bits();
+        entry.last_seen = Instant::now();
+        self.resolve_tx_conflict();
+    }
+
+    fn remove(&mut self, stream: &AudioStream) {
+        self.discovered_by_flow
+            .remove(&(stream.dst_addr, stream.dst_port));
+    }
+
+    fn expire(&mut self) {
+        let now = Instant::now();
+        self.discovered_by_flow
+            .retain(|_, stream| now.duration_since(stream.last_seen) < DISCOVERY_STALE_AFTER);
+    }
+
+    fn selected_stream(&self) -> Option<DiscoveredStream> {
+        self.discovered_by_flow
+            .values()
+            .min_by_key(|stream| {
+                (
+                    priority(stream.discovery_sources),
+                    stream.session_name.clone(),
+                    stream.source_ip,
+                )
+            })
+            .cloned()
+            .or_else(|| self.observed_fallback.clone())
+    }
+
+    fn snapshot(&self) -> ControlSnapshot {
+        let selected = self.selected_stream();
+        let discovery_source = selected
+            .as_ref()
+            .map(|stream| {
+                if stream.discovery_sources & DiscoverySource::Sap.bits() != 0 {
+                    DiscoverySource::Sap
+                } else if stream.discovery_sources & DiscoverySource::MdnsRtsp.bits() != 0 {
+                    DiscoverySource::MdnsRtsp
+                } else {
+                    DiscoverySource::ObservedRtp
+                }
+            })
+            .unwrap_or_default();
+        ControlSnapshot {
+            running: self.running,
+            selected_stream: selected,
+            discovered_count: self.discovered_by_flow.len()
+                + usize::from(self.observed_fallback.is_some()),
+            discovery_source,
+            sap_running: self.sap_running,
+            mdns_running: self.mdns_running,
+            rtsp_running: self.rtsp_running,
+            ptp: self.ptp.status(),
+            rtp_loss_count: self.rtp_health.loss_count,
+            rtp_sequence_reset_count: self.rtp_health.sequence_reset_count,
+            rtp_timestamp_jump_count: self.rtp_health.timestamp_jump_count,
+            rtp_jitter_samples: self.rtp_health.jitter_samples,
+            tx_stream: self.tx_stream,
+        }
+    }
+
+    fn resolve_tx_conflict(&mut self) {
+        let Some(selected) = self.selected_stream() else {
+            return;
+        };
+        if self.tx_stream.dst_ip != selected.stream.dst_addr {
+            return;
+        }
+        self.tx_stream.dst_ip = next_free_multicast(self.tx_stream.dst_ip, |candidate| {
+            self.discovered_by_flow
+                .values()
+                .any(|stream| stream.stream.dst_addr == candidate)
+        });
+        self.local_sdp = local_audio_stream_from_tx(self.tx_stream).to_sdp();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RtpHealth {
+    last_sequence: Option<u16>,
+    last_timestamp: Option<u32>,
+    last_arrival_packet: u64,
+    packet_index: u64,
+    loss_count: u64,
+    sequence_reset_count: u64,
+    timestamp_jump_count: u64,
+    jitter_samples: f64,
+}
+
+impl RtpHealth {
+    fn observe(&mut self, sequence: u16, timestamp: u32, samples_per_packet: u16) {
+        self.packet_index = self.packet_index.wrapping_add(1);
+        if let Some(last_sequence) = self.last_sequence {
+            let expected = last_sequence.wrapping_add(1);
+            if sequence != expected {
+                let gap = sequence.wrapping_sub(expected);
+                if gap > 0 && gap < 0x8000 {
+                    self.loss_count += gap as u64;
+                } else {
+                    self.sequence_reset_count += 1;
+                }
+            }
+        }
+        if let Some(last_timestamp) = self.last_timestamp {
+            let expected = last_timestamp.wrapping_add(samples_per_packet as u32);
+            if timestamp != expected {
+                self.timestamp_jump_count += 1;
+            }
+            let transit = (timestamp.wrapping_sub(last_timestamp) as i64)
+                - ((self.packet_index - self.last_arrival_packet) as i64
+                    * samples_per_packet as i64);
+            let delta = transit.unsigned_abs() as f64;
+            self.jitter_samples += (delta - self.jitter_samples) * RTP_JITTER_ALPHA;
+        }
+        self.last_sequence = Some(sequence);
+        self.last_timestamp = Some(timestamp);
+        self.last_arrival_packet = self.packet_index;
+    }
+}
+
+impl Control {
+    pub fn new(config: ControlConfig) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::new(&config))),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            config,
+        }
+    }
+
+    pub fn start(&mut self) {
+        if self.snapshot().running {
+            return;
+        }
+        self.stop.store(false, Ordering::Relaxed);
+        if let Ok(mut state) = self.state.lock() {
+            state.running = true;
+        }
+        if self.config.enable_sap {
+            self.spawn_sap();
+        }
+        if self.config.enable_mdns {
+            self.spawn_mdns();
+        }
+        if self.config.enable_rtsp {
+            self.spawn_rtsp();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut state) = self.state.lock() {
+            if state.sap_running {
+                let _ = send_sap_delete(self.config.interface_ip, &state.local_sdp);
+            }
+            state.running = false;
+            state.sap_running = false;
+            state.mdns_running = false;
+            state.rtsp_running = false;
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+
+    pub fn snapshot(&self) -> ControlSnapshot {
+        self.state
+            .lock()
+            .map(|state| state.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn discovered_streams(&self) -> Vec<DiscoveredStream> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut streams: Vec<_> = state.discovered_by_flow.values().cloned().collect();
+        if let Some(fallback) = &state.observed_fallback {
+            streams.push(fallback.clone());
+        }
+        streams.sort_by(|left, right| left.session_name.cmp(&right.session_name));
+        streams
+    }
+
+    pub fn selected_stream(&self) -> Option<DiscoveredStream> {
+        self.state.lock().ok()?.selected_stream()
+    }
+
+    pub fn observe_packet(&self, frame: &[u8]) -> Result<Option<DiscoveredStream>, ControlError> {
+        let udp = packet::parse_udp_frame(frame)?;
+        if udp.dst_port == 319 || udp.dst_port == 320 || udp.src_port == 319 || udp.src_port == 320
+        {
+            if let Ok(mut state) = self.state.lock() {
+                let _ = state.ptp.observe(udp.payload);
+            }
+            return Ok(None);
+        }
+
+        let rtp = rtp::parse(udp.payload)?;
+        let mut state = self.state.lock().map_err(|_| ControlError::Unsupported)?;
+        let selected = state.selected_stream();
+        if let Some(selected) = &selected {
+            if selected.stream.dst_addr != udp.dst_ip
+                || selected.stream.dst_port != udp.dst_port
+                || selected.stream.payload_type != rtp.header.payload_type
+                || (selected.ssrc != 0 && selected.ssrc != rtp.header.ssrc)
+            {
+                return Err(ControlError::StreamMismatch);
+            }
+            state.rtp_health.observe(
+                rtp.header.sequence_number,
+                rtp.header.timestamp,
+                selected.stream.samples_per_packet(),
+            );
+            return Ok(Some(selected.clone()));
+        }
+
+        if state.observed_fallback.is_none() {
+            if let Some(stream) = observed_stream_from_rtp(&udp, &rtp) {
+                state.observed_fallback = Some(stream);
+            }
+        }
+        let fallback = state.observed_fallback.clone();
+        if let Some(stream) = &fallback {
+            state.rtp_health.observe(
+                rtp.header.sequence_number,
+                rtp.header.timestamp,
+                stream.stream.samples_per_packet(),
+            );
+        }
+        Ok(fallback)
+    }
+
+    pub fn register_discovered(
+        &self,
+        stream: AudioStream,
+        source_ip: Ipv4Addr,
+        source: DiscoverySource,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.upsert(stream, source_ip, source);
+        }
+    }
+
+    fn spawn_sap(&mut self) {
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.stop);
+        let local_ip = self.config.interface_ip;
+        let handle = thread::spawn(move || {
+            let listen = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, SAP_PORT));
+            if let Ok(socket) = listen {
+                let _ = socket.join_multicast_v4(&SAP_GROUP, &local_ip);
+                let _ = socket.set_read_timeout(Some(LISTEN_TICK));
+                if let Ok(mut state) = state.lock() {
+                    state.sap_running = true;
+                }
+                let mut listener = SapListener::new(socket);
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.recv() {
+                        Ok(Some(packet)) => handle_sap_packet(&state, packet, local_ip),
+                        Ok(None) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                    if let Ok(mut state) = state.lock() {
+                        state.expire();
+                    }
+                }
+            }
+            if let Ok(mut state) = state.lock() {
+                state.sap_running = false;
+            }
+        });
+        self.threads.push(handle);
+
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.stop);
+        let local_ip = self.config.interface_ip;
+        let handle = thread::spawn(move || {
+            let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(local_ip, 0)) else {
+                return;
+            };
+            let _ = socket.set_multicast_ttl_v4(32);
+            let _ = socket.set_multicast_loop_v4(false);
+            let sender = SapSender::to_default_group(socket, local_ip);
+            let mut last_announce = Instant::now() - ANNOUNCE_INTERVAL;
+            while !stop.load(Ordering::Relaxed) {
+                if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
+                    if let Ok(state) = state.lock() {
+                        let _ = sender.announce(&state.local_sdp);
+                    }
+                    last_announce = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if let Ok(state) = state.lock() {
+                let _ = sender.delete(&state.local_sdp);
+            }
+        });
+        self.threads.push(handle);
+    }
+
+    fn spawn_mdns(&mut self) {
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.stop);
+        let config = self.config;
+        let handle = thread::spawn(move || {
+            let Ok(responder) = Responder::new() else {
+                return;
+            };
+            let service = Service::ravenna_session(crate::DEFAULT_SESSION_NAME, config.rtsp_port);
+            let fullname = responder.register(&service).ok();
+            if let Ok(mut state) = state.lock() {
+                state.mdns_running = true;
+            }
+
+            if let Ok(rx) = responder.browse("_ravenna_session._sub._rtsp._tcp.local.") {
+                while !stop.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(LISTEN_TICK) {
+                        Ok(BrowseEvent::Found(service)) => {
+                            if service.hosts.contains(&config.interface_ip) {
+                                continue;
+                            }
+                            if let Some(host) = service.hosts.first() {
+                                let url = format!(
+                                    "rtsp://{}:{}/by-name/{}",
+                                    host,
+                                    service.port,
+                                    rtsp_path_escape(&service.instance)
+                                );
+                                if let Ok(stream) = rtsp::describe(&url) {
+                                    if let Ok(mut state) = state.lock() {
+                                        state.upsert(stream, *host, DiscoverySource::MdnsRtsp);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(BrowseEvent::Removed { .. }) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            } else {
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(LISTEN_TICK);
+                }
+            }
+
+            if let Some(fullname) = fullname {
+                let _ = responder.unregister(&fullname);
+            }
+            if let Ok(mut state) = state.lock() {
+                state.mdns_running = false;
+            }
+        });
+        self.threads.push(handle);
+    }
+
+    fn spawn_rtsp(&mut self) {
+        let Ok(listener) = TcpListener::bind((Ipv4Addr::UNSPECIFIED, self.config.rtsp_port)) else {
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.rtsp_running = true;
+        }
+        let sessions: Arc<dyn Sessions> = Arc::new(LocalSessions {
+            state: Arc::clone(&self.state),
+        });
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.stop);
+        let handle = thread::spawn(move || {
+            rtsp::serve_until(listener, sessions, stop);
+            if let Ok(mut state) = state.lock() {
+                state.rtsp_running = false;
+            }
+        });
+        self.threads.push(handle);
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct LocalSessions {
+    state: Arc<Mutex<State>>,
+}
+
+impl Sessions for LocalSessions {
+    fn describe(&self, target: &SessionTarget) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        match target {
+            SessionTarget::ById(0) => Some(state.local_sdp.clone()),
+            SessionTarget::ByName(name) if name == crate::DEFAULT_SESSION_NAME => {
+                Some(state.local_sdp.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn decode_packet(
+    config: &StreamConfig,
+    frame: &[u8],
+    output: &mut [f32],
+) -> Result<PacketInfo, ControlError> {
+    let udp = packet::parse_udp_frame(frame)?;
+    if !udp.dst_ip.is_multicast() || udp.dst_ip != config.dst_ip || udp.dst_port != config.dst_port
+    {
+        return Err(ControlError::StreamMismatch);
+    }
+    let rtp = rtp::parse(udp.payload)?;
+    if rtp.header.payload_type != config.payload_type {
+        return Err(ControlError::StreamMismatch);
+    }
+    if config.ssrc != 0 && rtp.header.ssrc != config.ssrc {
+        return Err(ControlError::StreamMismatch);
+    }
+
+    let frame_count = pcm::decode_interleaved(
+        config.encoding,
+        config.channel_count as usize,
+        rtp.payload,
+        output,
+    )?;
+    Ok(PacketInfo {
+        sample_rate: crate::AES67_SAMPLE_RATE,
+        channel_count: config.channel_count,
+        frame_count: frame_count as u16,
+        encoding: config.encoding,
+        payload_type: rtp.header.payload_type,
+        sequence_number: rtp.header.sequence_number,
+        timestamp: rtp.header.timestamp,
+        ssrc: rtp.header.ssrc,
+        src_ip: udp.src_ip,
+        dst_ip: udp.dst_ip,
+        src_port: udp.src_port,
+        dst_port: udp.dst_port,
+        packet_len: frame.len(),
+        rtp_payload_len: rtp.payload.len(),
+    })
+}
+
+pub fn encode_packet(
+    config: &StreamConfig,
+    input: &[f32],
+    frame_count: usize,
+    output: &mut [u8],
+) -> Result<(usize, PacketInfo), ControlError> {
+    let pcm_len = pcm::encoded_len(config.encoding, config.channel_count as usize, frame_count)?;
+    let rtp_offset = packet::udp_payload_offset(config.vlan_tci);
+    let pcm_offset = rtp_offset + rtp::FIXED_HEADER_LEN;
+    let required = pcm_offset
+        .checked_add(pcm_len)
+        .ok_or(ControlError::Unsupported)?;
+    if output.len() < required {
+        return Err(packet::PacketError::OutputTooSmall.into());
+    }
+
+    pcm::encode_interleaved(
+        config.encoding,
+        config.channel_count as usize,
+        input,
+        frame_count,
+        &mut output[pcm_offset..required],
+    )?;
+    rtp::build_header(
+        RtpBuildConfig {
+            marker: false,
+            payload_type: config.payload_type,
+            sequence_number: config.sequence_number,
+            timestamp: config.timestamp,
+            ssrc: config.ssrc,
+        },
+        &mut output[rtp_offset..pcm_offset],
+    )?;
+
+    let len = packet::build_udp_frame_in_place(
+        UdpFrameConfig {
+            dst_mac: packet::multicast_mac(config.dst_ip),
+            src_mac: config.src_mac,
+            vlan_tci: config.vlan_tci,
+            src_ip: config.src_ip,
+            dst_ip: config.dst_ip,
+            src_port: config.src_port,
+            dst_port: config.dst_port,
+            identification: config.sequence_number,
+            ttl: config.ttl,
+        },
+        rtp::FIXED_HEADER_LEN + pcm_len,
+        output,
+    )?;
+
+    Ok((
+        len,
+        PacketInfo {
+            sample_rate: crate::AES67_SAMPLE_RATE,
+            channel_count: config.channel_count,
+            frame_count: frame_count as u16,
+            encoding: config.encoding,
+            payload_type: config.payload_type,
+            sequence_number: config.sequence_number,
+            timestamp: config.timestamp,
+            ssrc: config.ssrc,
+            src_ip: config.src_ip,
+            dst_ip: config.dst_ip,
+            src_port: config.src_port,
+            dst_port: config.dst_port,
+            packet_len: len,
+            rtp_payload_len: pcm_len,
+        },
+    ))
+}
+
+pub fn packet_frame_len(
+    vlan_tagged: bool,
+    encoding: Encoding,
+    channel_count: u8,
+    samples_per_packet: u16,
+) -> Result<usize, ControlError> {
+    let pcm_len = pcm::encoded_len(
+        encoding,
+        channel_count as usize,
+        samples_per_packet as usize,
+    )?;
+    Ok(packet::ethernet_header_len(vlan_tagged.then_some(0))
+        + packet::IPV4_HEADER_LEN
+        + packet::UDP_HEADER_LEN
+        + rtp::FIXED_HEADER_LEN
+        + pcm_len)
+}
+
+pub fn select_samples_per_packet(
+    mtu: usize,
+    vlan_tagged: bool,
+    encoding: Encoding,
+    channel_count: u8,
+) -> Result<u16, ControlError> {
+    for samples in [48, 6] {
+        if packet_frame_len(vlan_tagged, encoding, channel_count, samples)? <= mtu {
+            return Ok(samples);
+        }
+    }
+    Err(ControlError::MtuTooSmall {
+        mtu,
+        required: packet_frame_len(vlan_tagged, encoding, channel_count, 6)?,
+    })
+}
+
+fn handle_sap_packet(state: &Arc<Mutex<State>>, packet: SapPacket, local_ip: Ipv4Addr) {
+    if packet.source == local_ip {
+        return;
+    }
+    match packet.kind {
+        SapKind::Announce => {
+            if let Ok(stream) = AudioStream::from_sdp(&packet.sdp) {
+                if let Ok(mut state) = state.lock() {
+                    state.upsert(stream, packet.source, DiscoverySource::Sap);
+                }
+            }
+        }
+        SapKind::Delete => {
+            if let Ok(stream) = AudioStream::from_sdp(&packet.sdp) {
+                if let Ok(mut state) = state.lock() {
+                    state.remove(&stream);
+                }
+            }
+        }
+    }
+}
+
+fn send_sap_delete(local_ip: Ipv4Addr, sdp: &str) -> std::io::Result<()> {
+    let socket = UdpSocket::bind(SocketAddrV4::new(local_ip, 0))?;
+    SapSender::to_default_group(socket, local_ip).delete(sdp)
+}
+
+fn local_audio_stream(config: &ControlConfig) -> AudioStream {
+    local_audio_stream_from_tx(config.tx_stream)
+}
+
+fn local_audio_stream_from_tx(tx: StreamConfig) -> AudioStream {
+    let mut stream = AudioStream::new(crate::DEFAULT_SESSION_NAME, tx.src_ip, tx.dst_ip);
+    stream.dst_port = tx.dst_port;
+    stream.ttl = tx.ttl;
+    stream.payload_type = tx.payload_type;
+    stream.encoding = tx.encoding;
+    stream.channels = tx.channel_count;
+    stream.ptime_ms = tx.samples_per_packet as f32 * 1000.0 / crate::AES67_SAMPLE_RATE as f32;
+    stream
+}
+
+fn observed_stream_from_rtp(
+    udp: &crate::packet::UdpFrame<'_>,
+    rtp: &crate::rtp::RtpPacket<'_>,
+) -> Option<DiscoveredStream> {
+    if !udp.dst_ip.is_multicast() {
+        return None;
+    }
+    let (encoding, channels) = infer_encoding_and_channels(rtp.payload)?;
+    let mut stream = AudioStream::new("Observed AES67 RTP", udp.src_ip, udp.dst_ip);
+    stream.dst_port = udp.dst_port;
+    stream.payload_type = rtp.header.payload_type;
+    stream.encoding = encoding;
+    stream.channels = channels;
+    stream.sync_time = Some(rtp.header.timestamp);
+    Some(DiscoveredStream {
+        session_name: stream.session_name.clone(),
+        source_ip: udp.src_ip,
+        stream,
+        discovery_sources: DiscoverySource::ObservedRtp.bits(),
+        last_seen: Instant::now(),
+        ssrc: rtp.header.ssrc,
+    })
+}
+
+fn infer_encoding_and_channels(payload: &[u8]) -> Option<(Encoding, u8)> {
+    for encoding in [Encoding::L24, Encoding::L16, Encoding::L32] {
+        let sample_bytes = encoding.bytes_per_sample();
+        let bytes_per_channel = crate::DEFAULT_SAMPLES_PER_PACKET as usize * sample_bytes;
+        if payload.len().is_multiple_of(bytes_per_channel) {
+            let channels = payload.len() / bytes_per_channel;
+            if (1..=crate::MAX_CHANNELS as usize).contains(&channels) {
+                return Some((encoding, channels as u8));
+            }
+        }
+    }
+    None
+}
+
+fn rtsp_path_escape(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut output = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            output.push(byte as char);
+        } else {
+            output.push('%');
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    output
+}
+
+fn priority(bits: u32) -> u8 {
+    if bits & DiscoverySource::Sap.bits() != 0 {
+        0
+    } else if bits & DiscoverySource::MdnsRtsp.bits() != 0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn next_free_multicast(start: Ipv4Addr, conflicts: impl Fn(Ipv4Addr) -> bool) -> Ipv4Addr {
+    let mut octets = start.octets();
+    if octets[0] != 239 || octets[1] != 69 || octets[2] != 0 {
+        octets = crate::DEFAULT_MULTICAST_IP.octets();
+    }
+    for _ in 0..=253 {
+        octets[3] = if octets[3] >= 254 { 1 } else { octets[3] + 1 };
+        let candidate = Ipv4Addr::from(octets);
+        if !conflicts(candidate) {
+            return candidate;
+        }
+    }
+    Ipv4Addr::from(octets)
+}
+
+fn default_ssrc(mac: [u8; 6], ip: Ipv4Addr) -> u32 {
+    let mut hash = 0x811c_9dc5_u32;
+    for byte in mac.into_iter().chain(ip.octets()) {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> ControlConfig {
+        ControlConfig::new(
+            Ipv4Addr::new(192, 168, 1, 10),
+            [0x02, 0x4f, 0x53, 0x43, 0, 1],
+            2,
+        )
+    }
+
+    #[test]
+    fn encode_decode_round_trips_for_channel_counts() {
+        for channels in [2, 8, 16, 32, 64] {
+            let mut config = config().tx_stream;
+            config.channel_count = channels;
+            config.fit_to_mtu(1500).unwrap();
+            let frames = config.samples_per_packet as usize;
+            let input: Vec<f32> = (0..frames * channels as usize)
+                .map(|index| (index as f32 % 31.0) / 31.0 - 0.5)
+                .collect();
+            let mut packet = vec![0; 10_000];
+            let (len, _) = encode_packet(&config, &input, frames, &mut packet).unwrap();
+            assert!(len <= 1500, "{channels} channels produced {len} bytes");
+            let mut output = vec![0.0; input.len()];
+            let info = decode_packet(&config, &packet[..len], &mut output).unwrap();
+            assert_eq!(info.frame_count, frames as u16);
+            assert_eq!(info.channel_count, channels);
+            for (left, right) in input.iter().zip(output.iter()) {
+                assert!((left - right).abs() < 0.000_001);
+            }
+        }
+    }
+
+    #[test]
+    fn mtu_selection_uses_one_ms_when_it_fits_and_125_us_otherwise() {
+        assert_eq!(
+            select_samples_per_packet(1500, false, Encoding::L24, 2).unwrap(),
+            48
+        );
+        assert_eq!(
+            select_samples_per_packet(1500, false, Encoding::L24, 8).unwrap(),
+            48
+        );
+        for channels in [16, 32, 64] {
+            assert_eq!(
+                select_samples_per_packet(1500, false, Encoding::L24, channels).unwrap(),
+                6
+            );
+        }
+        assert!(matches!(
+            select_samples_per_packet(1200, true, Encoding::L32, 64),
+            Err(ControlError::MtuTooSmall { .. })
+        ));
+    }
+
+    #[test]
+    fn decodes_one_ms_stereo_l24_packet_to_48_frames() {
+        let config = config().tx_stream;
+        let input = vec![0.25; config.samples_per_packet as usize * 2];
+        let mut packet = vec![0; 2048];
+        let (len, _) = encode_packet(&config, &input, 48, &mut packet).unwrap();
+        let mut output = vec![0.0; 96];
+        let info = decode_packet(&config, &packet[..len], &mut output).unwrap();
+        assert_eq!(info.frame_count, 48);
+        assert_eq!(output.len(), 96);
+    }
+
+    #[test]
+    fn decode_rejects_wrong_ssrc_when_config_pins_it() {
+        let config = config().tx_stream;
+        let input = vec![0.25; config.samples_per_packet as usize * 2];
+        let mut packet = vec![0; 2048];
+        let (len, _) = encode_packet(&config, &input, 48, &mut packet).unwrap();
+        let mut output = vec![0.0; 96];
+
+        let mut wrong = config;
+        wrong.ssrc = config.ssrc.wrapping_add(1);
+        assert!(matches!(
+            decode_packet(&wrong, &packet[..len], &mut output),
+            Err(ControlError::StreamMismatch)
+        ));
+
+        let mut unpinned = wrong;
+        unpinned.ssrc = 0;
+        assert!(decode_packet(&unpinned, &packet[..len], &mut output).is_ok());
+    }
+
+    #[test]
+    fn escapes_mdns_rtsp_session_names_for_url_paths() {
+        assert_eq!(
+            rtsp_path_escape("OpenSoundcard AES67 TX"),
+            "OpenSoundcard%20AES67%20TX"
+        );
+        assert_eq!(rtsp_path_escape("name_1-2.3~"), "name_1-2.3~");
+    }
+
+    #[test]
+    fn auto_selects_discovery_before_observed_rtp() {
+        let control = Control::new(config());
+        let sap = AudioStream::new(
+            "SAP Line",
+            Ipv4Addr::new(192, 168, 1, 20),
+            Ipv4Addr::new(239, 69, 0, 30),
+        );
+        control.register_discovered(sap.clone(), sap.origin_addr, DiscoverySource::Sap);
+        let selected = control.selected_stream().unwrap();
+        assert_eq!(selected.session_name, "SAP Line");
+        assert_eq!(control.snapshot().discovery_source, DiscoverySource::Sap);
+    }
+
+    #[test]
+    fn merges_registry_sources_by_multicast_flow() {
+        let control = Control::new(config());
+        let mut stream = AudioStream::new(
+            "SAP Line",
+            Ipv4Addr::new(192, 168, 1, 20),
+            Ipv4Addr::new(239, 69, 0, 30),
+        );
+        control.register_discovered(stream.clone(), stream.origin_addr, DiscoverySource::Sap);
+        stream.session_name = "mDNS Line".into();
+        control.register_discovered(
+            stream.clone(),
+            stream.origin_addr,
+            DiscoverySource::MdnsRtsp,
+        );
+        let streams = control.discovered_streams();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(
+            streams[0].discovery_sources,
+            DiscoverySource::Sap.bits() | DiscoverySource::MdnsRtsp.bits()
+        );
+    }
+
+    #[test]
+    fn tx_multicast_conflict_increments_last_octet() {
+        let control = Control::new(config());
+        let stream = AudioStream::new(
+            "Conflict",
+            Ipv4Addr::new(192, 168, 1, 20),
+            crate::DEFAULT_MULTICAST_IP,
+        );
+        control.register_discovered(stream, Ipv4Addr::new(192, 168, 1, 20), DiscoverySource::Sap);
+        assert_eq!(
+            control.snapshot().tx_stream.dst_ip,
+            Ipv4Addr::new(239, 69, 0, 3)
+        );
+    }
+}

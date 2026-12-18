@@ -33,7 +33,7 @@ struct ContentView: View {
 
   private var header: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text("OpenSoundcard GigaACE")
+      Text("OpenSoundcard A&H")
         .font(.system(size: 28, weight: .semibold))
       HStack(spacing: 10) {
         StatePill(text: statusModel.captureState, tone: statusModel.captureTone)
@@ -51,7 +51,7 @@ struct StatusPopoverView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("OpenSoundcard GigaACE")
+      Text("OpenSoundcard A&H")
         .font(.headline)
 
       StatusRow(label: "CoreAudio Plug-in", value: statusModel.pluginStatus)
@@ -95,7 +95,9 @@ private struct DeviceSection: View {
         StatusRow(label: scriptPath.label, value: scriptPath.url.path)
       }
       StatusRow(label: "Sample Rate", value: statusModel.sampleRateText)
-      StatusRow(label: "Channels", value: statusModel.channelsText)
+      StatusRow(label: "Protocol", value: statusModel.activeProtocolText)
+      StatusRow(label: "Input Channels", value: statusModel.inputChannelsText)
+      StatusRow(label: "Output Channels", value: statusModel.outputChannelsText)
     }
   }
 }
@@ -105,6 +107,19 @@ private struct SettingsSection: View {
 
   var body: some View {
     PanelSection(title: "Settings") {
+      Picker(
+        "Protocol",
+        selection: Binding(
+          get: { statusModel.selectedProtocolProfile },
+          set: { statusModel.selectProtocolProfile($0) }
+        )
+      ) {
+        ForEach(statusModel.protocolProfiles) { profile in
+          Text(profile.displayName).tag(profile)
+        }
+      }
+      .pickerStyle(.segmented)
+
       Picker(
         "Channels",
         selection: Binding(
@@ -117,6 +132,7 @@ private struct SettingsSection: View {
         }
       }
       .pickerStyle(.segmented)
+      .disabled(statusModel.isChannelCountSelectionDisabled)
 
       Picker(
         "Target Buffer",
@@ -139,10 +155,14 @@ private struct SettingsSection: View {
         )
       )
 
-      StatusRow(label: "Sample Rate", value: "96 kHz")
+      StatusRow(label: "Protocol", value: statusModel.selectedProtocolText)
+      StatusRow(label: "Status", value: statusModel.profileStatusText)
+      StatusRow(label: "Sample Rate", value: statusModel.selectedSampleRateText)
       StatusRow(label: "Encoding", value: statusModel.encodingText)
-      StatusRow(label: "Target Channels", value: statusModel.selectedChannelCountText)
-      StatusRow(label: "Active Channels", value: statusModel.channelsText)
+      StatusRow(label: "Target Input Channels", value: statusModel.selectedInputChannelsText)
+      StatusRow(label: "Target Output Channels", value: statusModel.selectedOutputChannelsText)
+      StatusRow(label: "Active Input Channels", value: statusModel.inputChannelsText)
+      StatusRow(label: "Active Output Channels", value: statusModel.outputChannelsText)
       StatusRow(label: "Target Buffer", value: statusModel.selectedBufferFramesText)
       StatusRow(label: "Active Buffer", value: statusModel.activeBufferFramesText)
       StatusRow(label: "Target Latency", value: statusModel.selectedLatencyText)
@@ -194,8 +214,33 @@ private struct CaptureSection: View {
       StatusRow(label: "State", value: statusModel.captureState)
       StatusRow(label: "Packets/sec", value: statusModel.packetsPerSecondText)
       StatusRow(label: "Decoded frames/sec", value: statusModel.decodedFramesPerSecondText)
+      StatusRow(label: "ACE TX", value: statusModel.aceTransmitStatusText)
+      StatusRow(label: "AES67 TX", value: statusModel.aes67TransmitStatusText)
+      StatusRow(label: "AES67 stream", value: statusModel.aes67SelectedStreamText)
+      StatusRow(label: "AES67 discovery", value: statusModel.aes67DiscoverySourceText)
+      StatusRow(label: "AES67 PTP", value: statusModel.aes67PtpStatusText)
+      StatusRow(label: "AES67 SAP", value: statusModel.aes67SapStateText)
+      StatusRow(label: "AES67 mDNS", value: statusModel.aes67MdnsStateText)
+      StatusRow(label: "AES67 RTSP", value: statusModel.aes67RtspStateText)
+      StatusRow(label: "AES67 RTP loss", value: statusModel.aes67RtpLossText)
+      StatusRow(label: "AES67 jitter", value: statusModel.aes67JitterText)
+      StatusRow(label: "AES67 sequence resets", value: statusModel.aes67SequenceResetsText)
+      StatusRow(label: "AES67 unsupported", value: statusModel.aes67UnsupportedStreamsText)
+      StatusRow(label: "AES67 late packets", value: statusModel.aes67LatePacketsText)
+      StatusRow(label: "AES67 duplicates", value: statusModel.aes67DuplicatePacketsText)
+      StatusRow(label: "AES67 reordered", value: statusModel.aes67ReorderedPacketsText)
+      StatusRow(label: "AES67 concealed frames", value: statusModel.aes67ConcealedFramesText)
+      StatusRow(label: "TX packets/sec", value: statusModel.txPacketRateText)
+      StatusRow(label: "Output FIFO", value: statusModel.outputBridgeStatusText)
+      StatusRow(label: "Observed ACE shape", value: statusModel.observedAceFrameShapeText)
       if statusModel.lastErrorText != "None" {
         StatusRow(label: "Last error", value: statusModel.lastErrorText)
+      }
+      if statusModel.lastDecodeErrorText != "None" {
+        StatusRow(label: "Last decode error", value: statusModel.lastDecodeErrorText)
+      }
+      if statusModel.lastTxErrorText != "None" {
+        StatusRow(label: "Last TX error", value: statusModel.lastTxErrorText)
       }
     }
   }
@@ -211,18 +256,21 @@ private struct StageboxSection: View {
           Text(variant.displayName).tag(variant.id)
         }
       }
+      .disabled(statusModel.isStageboxProbeDisabled)
       Stepper(
         "Duration: \(Int(statusModel.probeDurationSeconds))s",
         value: $statusModel.probeDurationSeconds,
         in: 1...30,
         step: 1
       )
+      .disabled(statusModel.isStageboxProbeDisabled)
       ControlButton(
         title: statusModel.stageboxProbeButtonTitle,
         systemImage: statusModel.stageboxProbeSystemImage
       ) {
         statusModel.stageboxProbe()
       }
+      .disabled(statusModel.isStageboxProbeDisabled)
       StatusRow(label: "Identification", value: statusModel.stageboxIdentification)
       StatusRow(label: "Active variant", value: statusModel.activeVariant)
       StatusRow(label: "Probe remaining", value: statusModel.probeRemainingText)
@@ -247,6 +295,8 @@ private struct BufferSection: View {
       StatusRow(label: "Write index", value: statusModel.writeIndexText)
       StatusRow(label: "Underruns", value: statusModel.underrunsText)
       StatusRow(label: "Overruns", value: statusModel.overrunsText)
+      StatusRow(label: "TX packets", value: statusModel.txPacketsText)
+      StatusRow(label: "TX underruns", value: statusModel.txUnderrunsText)
     }
   }
 }

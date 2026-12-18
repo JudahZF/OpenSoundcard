@@ -1,4 +1,6 @@
 use crate::status::{OscStatusSnapshot, OscStreamState};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const OSC_CHANNEL_COUNT: usize = 64;
 
@@ -145,6 +147,7 @@ impl OscPcmRing {
         last_error_code: i32,
     ) -> OscStatusSnapshot {
         OscStatusSnapshot {
+            struct_size: std::mem::size_of::<OscStatusSnapshot>() as u32,
             state,
             sample_rate,
             channel_count: self.channel_count as u32,
@@ -156,7 +159,116 @@ impl OscPcmRing {
             underrun_count: self.underrun_count,
             overrun_count: self.overrun_count,
             last_error_code,
+            protocol_profile: Default::default(),
+            input_channel_count: self.channel_count as u32,
+            output_channel_count: 0,
+            tx_packet_count: 0,
+            tx_underrun_count: 0,
         }
+    }
+}
+
+/// Lock-free single-producer/single-consumer PCM ring used at the CoreAudio
+/// FFI boundary. Full rings drop new frames; unread samples are never
+/// overwritten while the consumer may be copying them.
+pub struct SpscPcmRing {
+    channel_count: usize,
+    capacity_frames: usize,
+    samples: UnsafeCell<Box<[f32]>>,
+    read_index: AtomicU64,
+    write_index: AtomicU64,
+    underrun_count: AtomicU64,
+    overrun_count: AtomicU64,
+}
+
+// Safety: the API has exactly one producer and one consumer. Release/acquire
+// publication prevents either side from accessing a slot owned by the other.
+unsafe impl Sync for SpscPcmRing {}
+
+impl SpscPcmRing {
+    pub fn new(channel_count: usize, capacity_frames: usize) -> Self {
+        assert!(channel_count > 0);
+        assert!(capacity_frames > 0);
+        Self {
+            channel_count,
+            capacity_frames,
+            samples: UnsafeCell::new(vec![0.0; channel_count * capacity_frames].into_boxed_slice()),
+            read_index: AtomicU64::new(0),
+            write_index: AtomicU64::new(0),
+            underrun_count: AtomicU64::new(0),
+            overrun_count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn channel_count(&self) -> usize {
+        self.channel_count
+    }
+
+    pub fn capacity_frames(&self) -> usize {
+        self.capacity_frames
+    }
+
+    pub fn read_index(&self) -> u64 {
+        self.read_index.load(Ordering::Acquire)
+    }
+
+    pub fn write_index(&self) -> u64 {
+        self.write_index.load(Ordering::Acquire)
+    }
+
+    pub fn underrun_count(&self) -> u64 {
+        self.underrun_count.load(Ordering::Relaxed)
+    }
+
+    pub fn overrun_count(&self) -> u64 {
+        self.overrun_count.load(Ordering::Relaxed)
+    }
+
+    pub fn write_interleaved(&self, input: &[f32]) -> usize {
+        debug_assert_eq!(input.len() % self.channel_count, 0);
+        let requested = input.len() / self.channel_count;
+        let write = self.write_index.load(Ordering::Relaxed);
+        let read = self.read_index.load(Ordering::Acquire);
+        let available = self.capacity_frames - (write - read) as usize;
+        let written = requested.min(available);
+        if written < requested {
+            self.overrun_count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let samples = unsafe { &mut *self.samples.get() };
+        for frame in 0..written {
+            let source = frame * self.channel_count;
+            let destination =
+                ((write as usize + frame) % self.capacity_frames) * self.channel_count;
+            samples[destination..destination + self.channel_count]
+                .copy_from_slice(&input[source..source + self.channel_count]);
+        }
+        self.write_index
+            .store(write + written as u64, Ordering::Release);
+        written
+    }
+
+    pub fn read_interleaved(&self, output: &mut [f32]) -> usize {
+        debug_assert_eq!(output.len() % self.channel_count, 0);
+        output.fill(0.0);
+        let requested = output.len() / self.channel_count;
+        let read = self.read_index.load(Ordering::Relaxed);
+        let write = self.write_index.load(Ordering::Acquire);
+        let read_frames = requested.min((write - read) as usize);
+
+        let samples = unsafe { &*self.samples.get() };
+        for frame in 0..read_frames {
+            let source = ((read as usize + frame) % self.capacity_frames) * self.channel_count;
+            let destination = frame * self.channel_count;
+            output[destination..destination + self.channel_count]
+                .copy_from_slice(&samples[source..source + self.channel_count]);
+        }
+        self.read_index
+            .store(read + read_frames as u64, Ordering::Release);
+        if read_frames < requested {
+            self.underrun_count.fetch_add(1, Ordering::Relaxed);
+        }
+        read_frames
     }
 }
 
@@ -236,5 +348,16 @@ mod tests {
         assert_eq!(output, [0.3, 0.4, 1.3, 1.4, 0.0, 0.0]);
         assert_eq!(ring.underrun_count(), 1);
         assert_eq!(ring.read_index(), ring.write_index());
+    }
+
+    #[test]
+    fn spsc_ring_drops_new_frames_instead_of_overwriting_unread_audio() {
+        let ring = SpscPcmRing::new(2, 2);
+        assert_eq!(ring.write_interleaved(&[1.0, 2.0, 3.0, 4.0]), 2);
+        assert_eq!(ring.write_interleaved(&[5.0, 6.0]), 0);
+        let mut output = [0.0; 4];
+        assert_eq!(ring.read_interleaved(&mut output), 2);
+        assert_eq!(output, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(ring.overrun_count(), 1);
     }
 }

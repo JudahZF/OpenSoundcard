@@ -12,6 +12,47 @@
 
 #define OSC_CHANNEL_COUNT 64
 
+#define OSC_AES67_STREAM_FLAG_VLAN_TAGGED (1 << 0)
+
+#define OSC_AES67_CONTROL_FLAG_ENABLE_SAP (1 << 0)
+
+#define OSC_AES67_CONTROL_FLAG_ENABLE_MDNS (1 << 1)
+
+#define OSC_AES67_CONTROL_FLAG_ENABLE_RTSP (1 << 2)
+
+#define OSC_ABI_VERSION 1
+
+/**
+ * Result code for protocol FFI helpers.
+ */
+typedef enum OscProtocolResult {
+  Ok = 0,
+  UnsupportedProfile = 1,
+  FrameTooShort = 2,
+  NonBroadcastDestination = 3,
+  UnsupportedFrameShape = 4,
+  OutputBufferTooSmall = 5,
+  InvalidArgument = 6,
+} OscProtocolResult;
+
+/**
+ * A&H protocol profile selected for packet decode/encode.
+ */
+typedef enum OscProtocolProfile {
+  GigaAce = 0,
+  AceClassic = 1,
+  Aes67 = 2,
+} OscProtocolProfile;
+
+/**
+ * AES67 PCM encoding used in RTP payloads.
+ */
+typedef enum OscAes67Encoding {
+  L16 = 16,
+  L24 = 24,
+  L32 = 32,
+} OscAes67Encoding;
+
 /**
  * Stream lifecycle state shared by the CoreAudio plug-in and manager.
  */
@@ -24,9 +65,166 @@ typedef enum OscStreamState {
 } OscStreamState;
 
 /**
+ * Static metadata for one experimental stagebox identity variant.
+ */
+typedef struct OscStageboxIdentityVariant {
+  uint32_t struct_size;
+  uint32_t id;
+  uint32_t ethertype;
+  uint32_t stream_type;
+  uint32_t frame_len;
+  double packet_rate;
+  const uint8_t *name;
+  uintptr_t name_len;
+  const uint8_t *note;
+  uintptr_t note_len;
+} OscStageboxIdentityVariant;
+
+/**
+ * Metadata returned when an Ethernet frame matches a console response.
+ */
+typedef struct OscStageboxConsoleResponse {
+  uint32_t struct_size;
+  uint8_t src_mac[6];
+  uint8_t known_avantis_mac;
+  uint8_t allen_heath_oui;
+} OscStageboxConsoleResponse;
+
+/**
+ * Packet metadata returned from a protocol decode.
+ */
+typedef struct OscProtocolFrameInfo {
+  enum OscProtocolProfile profile;
+  uint32_t sample_rate;
+  uint32_t channel_count;
+  uint32_t frame_len;
+  uint16_t ethertype;
+  uint16_t vlan_tci;
+  uint32_t flags;
+  uint32_t sequence;
+} OscProtocolFrameInfo;
+
+/**
+ * Packet metadata and Ethernet envelope used for protocol encode.
+ */
+typedef struct OscProtocolTxConfig {
+  uint32_t struct_size;
+  uint32_t profile;
+  uint32_t channel_count;
+  uint8_t src_mac[6];
+  uint8_t dst_mac[6];
+  uint16_t ethertype;
+  uint16_t vlan_tci;
+  uint32_t flags;
+  uint32_t sequence;
+} OscProtocolTxConfig;
+
+/**
+ * AES67 stream endpoint and RTP packet state.
+ */
+typedef struct OscAes67StreamConfig {
+  uint32_t struct_size;
+  uint32_t encoding;
+  uint32_t channel_count;
+  uint32_t samples_per_packet;
+  uint32_t payload_type;
+  uint32_t ssrc;
+  uint32_t sequence;
+  uint32_t timestamp;
+  uint32_t src_ip;
+  uint32_t dst_ip;
+  uint16_t src_port;
+  uint16_t dst_port;
+  uint16_t vlan_tci;
+  uint16_t flags;
+  uint8_t ttl;
+  uint8_t src_mac[6];
+  uint8_t reserved;
+} OscAes67StreamConfig;
+
+/**
+ * Metadata returned by AES67 packet encode/decode.
+ */
+typedef struct OscAes67PacketInfo {
+  uint32_t sample_rate;
+  uint32_t channel_count;
+  uint32_t frame_count;
+  enum OscAes67Encoding encoding;
+  uint32_t payload_type;
+  uint32_t sequence;
+  uint32_t timestamp;
+  uint32_t ssrc;
+  uint32_t src_ip;
+  uint32_t dst_ip;
+  uint16_t src_port;
+  uint16_t dst_port;
+  uintptr_t packet_len;
+  uintptr_t rtp_payload_len;
+} OscAes67PacketInfo;
+
+/**
+ * AES67 control-plane creation settings.
+ */
+typedef struct OscAes67ControlConfig {
+  uint32_t struct_size;
+  uint32_t interface_ip;
+  uint8_t interface_mac[6];
+  uint32_t channel_count;
+  uint32_t flags;
+  uint16_t rtsp_port;
+  struct OscAes67StreamConfig tx_stream;
+} OscAes67ControlConfig;
+
+/**
+ * Point-in-time AES67 discovery/PTP/RTP status.
+ */
+typedef struct OscAes67ControlSnapshot {
+  uint32_t struct_size;
+  uint32_t running;
+  uint32_t selected;
+  uint32_t discovered_count;
+  uint32_t discovery_source;
+  uint32_t sap_state;
+  uint32_t mdns_state;
+  uint32_t rtsp_state;
+  uint32_t ptp_domain;
+  uint8_t ptp_grandmaster_identity[8];
+  uint64_t ptp_announce_count;
+  uint64_t ptp_sync_count;
+  uint64_t rtp_loss_count;
+  uint64_t rtp_sequence_reset_count;
+  uint64_t rtp_timestamp_jump_count;
+  double rtp_jitter_samples;
+  uint32_t tx_multicast_ip;
+  uint16_t tx_port;
+  uint8_t reserved[6];
+} OscAes67ControlSnapshot;
+
+/**
+ * Fixed-size discovered stream record for C ABI callers.
+ */
+typedef struct OscAes67DiscoveredStream {
+  uint8_t session_name[64];
+  uint32_t source_ip;
+  uint32_t dst_ip;
+  uint16_t dst_port;
+  uint32_t payload_type;
+  enum OscAes67Encoding encoding;
+  uint32_t sample_rate;
+  uint32_t channel_count;
+  uint32_t samples_per_packet;
+  uint32_t discovery_sources;
+  uint32_t ptp_domain;
+  uint8_t ptp_grandmaster_identity[8];
+  uint32_t ssrc;
+  uint64_t last_seen_ms;
+} OscAes67DiscoveredStream;
+
+/**
  * Point-in-time stream status for FFI consumers.
  */
 typedef struct OscStatusSnapshot {
+  uint32_t struct_size;
   enum OscStreamState state;
   double sample_rate;
   uint32_t channel_count;
@@ -38,7 +236,213 @@ typedef struct OscStatusSnapshot {
   uint64_t underrun_count;
   uint64_t overrun_count;
   int32_t last_error_code;
+  enum OscProtocolProfile protocol_profile;
+  uint32_t input_channel_count;
+  uint32_t output_channel_count;
+  uint64_t tx_packet_count;
+  uint64_t tx_underrun_count;
 } OscStatusSnapshot;
+
+/**
+ * Return the number of available experimental stagebox identity variants.
+ */
+uint32_t osc_stagebox_identity_variant_count(void);
+
+/**
+ * Copy static metadata for the variant at `index` into `out_variant`.
+ *
+ * # Safety
+ *
+ * `out_variant` must be null or point to writable storage for one
+ * `OscStageboxIdentityVariant`.
+ */
+bool osc_stagebox_identity_variant_at(uint32_t index,
+                                      struct OscStageboxIdentityVariant *out_variant);
+
+/**
+ * Construct an experimental stagebox identity Ethernet frame.
+ *
+ * # Safety
+ *
+ * `out_frame` must point to `out_capacity` writable bytes. `out_len` may be
+ * null, otherwise it must point to writable storage for one byte length.
+ */
+enum OscProtocolResult osc_stagebox_build_identity_frame(uint32_t variant_id,
+                                                         uint8_t *out_frame,
+                                                         uintptr_t out_capacity,
+                                                         uintptr_t *out_len);
+
+/**
+ * Match one Ethernet frame against the known console-response shapes.
+ *
+ * # Safety
+ *
+ * `frame` must point to `frame_len` readable bytes. `out_response` must be
+ * null or point to writable storage for one `OscStageboxConsoleResponse`.
+ */
+bool osc_stagebox_console_response(const uint8_t *frame,
+                                   uintptr_t frame_len,
+                                   struct OscStageboxConsoleResponse *out_response);
+
+/**
+ * Decode one A&H protocol packet into one interleaved float32 PCM frame.
+ *
+ * # Safety
+ *
+ * `frame` must point to `frame_len` readable bytes. `output` must point to
+ * writable storage for `output_capacity` float samples. `out_info` may be
+ * null, otherwise it must point to writable storage for one
+ * `OscProtocolFrameInfo`.
+ */
+enum OscProtocolResult osc_protocol_decode_audio(uint32_t profile,
+                                                 const uint8_t *frame,
+                                                 uintptr_t frame_len,
+                                                 uint32_t max_channels,
+                                                 float *output,
+                                                 uintptr_t output_capacity,
+                                                 struct OscProtocolFrameInfo *out_info);
+
+/**
+ * Encode one interleaved float32 PCM frame into one A&H protocol packet.
+ *
+ * # Safety
+ *
+ * `config` must point to a readable `OscProtocolTxConfig`. `input` must point
+ * to at least `config.channel_count * frame_count` readable float samples.
+ * `out_frame` must point to `out_capacity` writable bytes. `out_len` may be
+ * null, otherwise it must point to writable storage for one byte length.
+ */
+enum OscProtocolResult osc_protocol_encode_audio(const struct OscProtocolTxConfig *config,
+                                                 const float *input,
+                                                 uint32_t frame_count,
+                                                 uint8_t *out_frame,
+                                                 uintptr_t out_capacity,
+                                                 uintptr_t *out_len);
+
+/**
+ * Return the native sample rate for a protocol profile.
+ */
+uint32_t osc_protocol_sample_rate(uint32_t profile);
+
+/**
+ * Return the default channel count for a protocol profile.
+ */
+uint32_t osc_protocol_default_channel_count(uint32_t profile);
+
+uint32_t osc_abi_version(void);
+
+/**
+ * Decode one AES67 RTP packet in an Ethernet/IPv4/UDP frame.
+ *
+ * # Safety
+ *
+ * `config` must point to a readable `OscAes67StreamConfig`. `frame` must point
+ * to `frame_len` readable bytes. `output` must point to writable storage for
+ * `output_capacity` float samples. `out_info` may be null.
+ */
+enum OscProtocolResult osc_aes67_decode_packet(const struct OscAes67StreamConfig *config,
+                                               const uint8_t *frame,
+                                               uintptr_t frame_len,
+                                               float *output,
+                                               uintptr_t output_capacity,
+                                               struct OscAes67PacketInfo *out_info);
+
+/**
+ * Encode one AES67 RTP packet in an Ethernet/IPv4/UDP frame.
+ *
+ * # Safety
+ *
+ * `config` must point to a readable `OscAes67StreamConfig`. `input` must point
+ * to at least `config.channel_count * frame_count` readable float samples.
+ * `out_frame` must point to writable storage. `out_len` and `out_info` may be
+ * null.
+ */
+enum OscProtocolResult osc_aes67_encode_packet(const struct OscAes67StreamConfig *config,
+                                               const float *input,
+                                               uint32_t frame_count,
+                                               uint8_t *out_frame,
+                                               uintptr_t out_capacity,
+                                               uintptr_t *out_len,
+                                               struct OscAes67PacketInfo *out_info);
+
+/**
+ * Create an AES67 control-plane handle.
+ *
+ * # Safety
+ *
+ * `config` must point to a readable `OscAes67ControlConfig`.
+ */
+void *osc_aes67_control_create(const struct OscAes67ControlConfig *config);
+
+/**
+ * Destroy an AES67 control-plane handle.
+ *
+ * # Safety
+ *
+ * `control` must be null or a pointer returned by
+ * `osc_aes67_control_create` that has not already been destroyed.
+ */
+void osc_aes67_control_destroy(void *control);
+
+/**
+ * Start AES67 discovery and local stream announcements.
+ *
+ * # Safety
+ *
+ * `control` must be a live AES67 control handle or null.
+ */
+bool osc_aes67_control_start(void *control);
+
+/**
+ * Stop AES67 discovery and local stream announcements.
+ *
+ * # Safety
+ *
+ * `control` must be a live AES67 control handle or null.
+ */
+void osc_aes67_control_stop(void *control);
+
+/**
+ * Copy the current AES67 control snapshot.
+ *
+ * # Safety
+ *
+ * `control` must be a live AES67 control handle or null. `out_snapshot` must
+ * point to writable storage for one `OscAes67ControlSnapshot`.
+ */
+bool osc_aes67_control_snapshot(void *control, struct OscAes67ControlSnapshot *out_snapshot);
+
+/**
+ * Copy discovered AES67 streams. Returns the total stream count available.
+ *
+ * # Safety
+ *
+ * `control` must be a live AES67 control handle or null. If `out_streams` is
+ * non-null, it must point to `capacity` writable stream records.
+ */
+uintptr_t osc_aes67_control_copy_discovered_streams(void *control,
+                                                    struct OscAes67DiscoveredStream *out_streams,
+                                                    uintptr_t capacity);
+
+/**
+ * Copy the currently selected AES67 stream, if any.
+ *
+ * # Safety
+ *
+ * `control` must be a live AES67 control handle or null. `out_stream` must
+ * point to writable storage for one discovered-stream record.
+ */
+bool osc_aes67_control_selected_stream(void *control, struct OscAes67DiscoveredStream *out_stream);
+
+/**
+ * Observe an RTP/PTP Ethernet frame for selection fallback and health metrics.
+ *
+ * # Safety
+ *
+ * `control` must be a live AES67 control handle or null. `frame` must point to
+ * `frame_len` readable bytes.
+ */
+bool osc_aes67_control_observe_rtp(void *control, const uint8_t *frame, uintptr_t frame_len);
 
 /**
  * Create an opaque OpenSoundcard engine for use through the C ABI.

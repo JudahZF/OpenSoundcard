@@ -10,10 +10,21 @@ pub enum OscStreamState {
     Error = 4,
 }
 
+/// A&H protocol profile selected for packet decode/encode.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OscProtocolProfile {
+    #[default]
+    GigaAce = 0,
+    AceClassic = 1,
+    Aes67 = 2,
+}
+
 /// Point-in-time stream status for FFI consumers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OscStatusSnapshot {
+    pub struct_size: u32,
     pub state: OscStreamState,
     pub sample_rate: f64,
     pub channel_count: u32,
@@ -25,11 +36,17 @@ pub struct OscStatusSnapshot {
     pub underrun_count: u64,
     pub overrun_count: u64,
     pub last_error_code: i32,
+    pub protocol_profile: OscProtocolProfile,
+    pub input_channel_count: u32,
+    pub output_channel_count: u32,
+    pub tx_packet_count: u64,
+    pub tx_underrun_count: u64,
 }
 
 impl Default for OscStatusSnapshot {
     fn default() -> Self {
         Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
             state: OscStreamState::Stopped,
             sample_rate: 0.0,
             channel_count: 0,
@@ -41,6 +58,11 @@ impl Default for OscStatusSnapshot {
             underrun_count: 0,
             overrun_count: 0,
             last_error_code: 0,
+            protocol_profile: OscProtocolProfile::GigaAce,
+            input_channel_count: 0,
+            output_channel_count: 0,
+            tx_packet_count: 0,
+            tx_underrun_count: 0,
         }
     }
 }
@@ -62,10 +84,20 @@ mod tests {
     }
 
     #[test]
+    fn protocol_profile_has_c_abi_layout() {
+        assert_eq!(size_of::<OscProtocolProfile>(), 4);
+        assert_eq!(align_of::<OscProtocolProfile>(), 4);
+        assert_eq!(OscProtocolProfile::GigaAce as u32, 0);
+        assert_eq!(OscProtocolProfile::AceClassic as u32, 1);
+        assert_eq!(OscProtocolProfile::Aes67 as u32, 2);
+    }
+
+    #[test]
     fn status_snapshot_has_c_abi_layout() {
-        assert_eq!(size_of::<OscStatusSnapshot>(), 80);
+        assert_eq!(size_of::<OscStatusSnapshot>(), 104);
         assert_eq!(align_of::<OscStatusSnapshot>(), 8);
-        assert_eq!(offset_of!(OscStatusSnapshot, state), 0);
+        assert_eq!(offset_of!(OscStatusSnapshot, struct_size), 0);
+        assert_eq!(offset_of!(OscStatusSnapshot, state), 4);
         assert_eq!(offset_of!(OscStatusSnapshot, sample_rate), 8);
         assert_eq!(offset_of!(OscStatusSnapshot, channel_count), 16);
         assert_eq!(offset_of!(OscStatusSnapshot, capacity_frames), 20);
@@ -76,5 +108,10 @@ mod tests {
         assert_eq!(offset_of!(OscStatusSnapshot, underrun_count), 56);
         assert_eq!(offset_of!(OscStatusSnapshot, overrun_count), 64);
         assert_eq!(offset_of!(OscStatusSnapshot, last_error_code), 72);
+        assert_eq!(offset_of!(OscStatusSnapshot, protocol_profile), 76);
+        assert_eq!(offset_of!(OscStatusSnapshot, input_channel_count), 80);
+        assert_eq!(offset_of!(OscStatusSnapshot, output_channel_count), 84);
+        assert_eq!(offset_of!(OscStatusSnapshot, tx_packet_count), 88);
+        assert_eq!(offset_of!(OscStatusSnapshot, tx_underrun_count), 96);
     }
 }

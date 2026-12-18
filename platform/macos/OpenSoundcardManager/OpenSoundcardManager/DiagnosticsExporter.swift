@@ -40,6 +40,9 @@ enum DiagnosticsExporter {
     CoreAudio device visible yes/no
     \(snapshot.installState.deviceVisible ? "yes" : "no")
 
+    legacy CoreAudio device visible yes/no
+    \(snapshot.installState.legacyDeviceVisible ? "yes" : "no")
+
     Ableton validation notes
     \(notesText(snapshot.abletonValidationNotes))
 
@@ -82,21 +85,24 @@ enum DiagnosticsExporter {
       return ["Unable to collect unified log lines: \(error.localizedDescription)"]
     }
 
-    let output = String(
-      data: outputPipe.fileHandleForReading.readDataToEndOfFile(),
-      encoding: .utf8
-    ) ?? ""
-    let errorOutput = String(
-      data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
-      encoding: .utf8
-    ) ?? ""
+    let output =
+      String(
+        data: outputPipe.fileHandleForReading.readDataToEndOfFile(),
+        encoding: .utf8
+      ) ?? ""
+    let errorOutput =
+      String(
+        data: errorPipe.fileHandleForReading.readDataToEndOfFile(),
+        encoding: .utf8
+      ) ?? ""
 
     guard process.terminationStatus == 0 else {
       let message = errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
       return ["Unable to collect unified log lines: \(message)"]
     }
 
-    let lines = output
+    let lines =
+      output
       .split(separator: "\n", omittingEmptySubsequences: false)
       .map(String.init)
       .suffix(limit)

@@ -75,60 +75,29 @@ struct StageboxIdentityVariant: Identifiable, Hashable {
     "\(id) \(name)"
   }
 
-  static let all: [StageboxIdentityVariant] = [
-    StageboxIdentityVariant(
-      id: 0,
-      name: "gx4816-slink-48k",
-      note: "GX4816/SLink reference shape at 48k packets/s.",
-      ethertype: 0x04EE,
-      streamType: 0x02,
-      frameLength: 1276,
-      packetRate: 48000
-    ),
-    StageboxIdentityVariant(
-      id: 1,
-      name: "gx4816-slink-96k",
-      note: "GX4816/SLink reference header at 96k packets/s.",
-      ethertype: 0x04EE,
-      streamType: 0x02,
-      frameLength: 1276,
-      packetRate: 96000
-    ),
-    StageboxIdentityVariant(
-      id: 2,
-      name: "avantis-header-gx-mac",
-      note: "Console-style header with GX4816 source MAC.",
-      ethertype: 0x04EE,
-      streamType: 0x02,
-      frameLength: 1276,
-      packetRate: 48000
-    ),
-    StageboxIdentityVariant(
-      id: 3,
-      name: "gx4816-stream01",
-      note: "GX4816 header with stream type 0x01.",
-      ethertype: 0x04EE,
-      streamType: 0x01,
-      frameLength: 1276,
-      packetRate: 48000
-    ),
-    StageboxIdentityVariant(
-      id: 4,
-      name: "gx4816-zero-prefix",
-      note: "GX4816 MAC and stream 0x02 with zeroed prefix bytes.",
-      ethertype: 0x04EE,
-      streamType: 0x02,
-      frameLength: 1276,
-      packetRate: 48000
-    ),
-    StageboxIdentityVariant(
-      id: 5,
-      name: "short-gace-identity",
-      note: "Short experimental ASCII GACE/GX4816 identity frame.",
-      ethertype: 0x04EE,
-      streamType: 0xF0,
-      frameLength: 64,
-      packetRate: 1000
-    ),
-  ]
+  static let all: [StageboxIdentityVariant] =
+    (0..<osc_stagebox_identity_variant_count()).compactMap { index in
+      var raw = OscStageboxIdentityVariant()
+      guard osc_stagebox_identity_variant_at(index, &raw),
+        let name = string(pointer: raw.name, count: raw.name_len),
+        let note = string(pointer: raw.note, count: raw.note_len),
+        let id = UInt8(exactly: raw.id),
+        let ethertype = UInt16(exactly: raw.ethertype),
+        let streamType = UInt8(exactly: raw.stream_type)
+      else { return nil }
+      return StageboxIdentityVariant(
+        id: id,
+        name: name,
+        note: note,
+        ethertype: ethertype,
+        streamType: streamType,
+        frameLength: Int(raw.frame_len),
+        packetRate: raw.packet_rate
+      )
+    }
+
+  private static func string(pointer: UnsafePointer<UInt8>?, count: UInt) -> String? {
+    guard let pointer else { return nil }
+    return String(decoding: UnsafeBufferPointer(start: pointer, count: Int(count)), as: UTF8.self)
+  }
 }
