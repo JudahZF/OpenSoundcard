@@ -221,101 +221,26 @@ struct CaptureControllerSnapshot {
   }
 }
 
-private struct Aes67PcmJitterBuffer {
-  struct Packet {
-    let timestamp: UInt32
-    let frameCount: Int
-    let samples: [Float32]
-  }
+/// All streams carry equally sized channel ranges with a common RTP timestamp.
+struct Aes67Layout {
+  let rate: Aes67SampleRate
+  let channels: UInt32
+  let streams: UInt32
+  let frames: UInt32
+  var width: UInt32 { channels / streams }
 
-  private let channelCount: Int
-  private let delayNanoseconds: UInt64 = 4_000_000
-  private var ssrc: UInt32?
-  private var pending: [UInt64: Packet] = [:]
-  private var expectedSequence: UInt64?
-  private var highestSequence: UInt64?
-  private var nextDeadline: UInt64?
-  private var framesPerPacket = 0
-  private var packetPeriodNanoseconds: UInt64 = 1_000_000
-  private var expectedTimestamp: UInt32 = 0
-  private(set) var latePackets: UInt64 = 0
-  private(set) var duplicatePackets: UInt64 = 0
-  private(set) var reorderedPackets: UInt64 = 0
-  private(set) var concealedFrames: UInt64 = 0
-
-  init(channelCount: Int) {
-    self.channelCount = channelCount
-  }
-
-  mutating func push(_ samples: [Float32], info: OscAes67PacketInfo, now: UInt64) {
-    let frameCount = Int(info.frameCount)
-    guard frameCount > 0, info.sample_rate > 0, samples.count == frameCount * channelCount else {
-      return
+  init?(rate: Aes67SampleRate, channels: UInt32, mtu: UInt32) {
+    for count: UInt32 in [1, 2, 4] where channels.isMultiple(of: count) {
+      let frames = osc_aes67_l24_samples_per_packet(rate.streamFlags, channels / count, mtu)
+      if frames > 0 {
+        self.rate = rate
+        self.channels = channels
+        self.streams = count
+        self.frames = frames
+        return
+      }
     }
-    if ssrc != info.ssrc || frameCount != framesPerPacket || expectedSequence == nil {
-      reset(
-        ssrc: info.ssrc, sequence: UInt16(truncatingIfNeeded: info.sequence),
-        timestamp: info.timestamp,
-        frameCount: frameCount, sampleRate: info.sample_rate, now: now)
-    }
-    var extended = extend(UInt16(truncatingIfNeeded: info.sequence))
-    if let expectedSequence, extended < expectedSequence {
-      latePackets += 1
-      return
-    }
-    if let expectedSequence, extended &- expectedSequence > 256 {
-      reset(
-        ssrc: info.ssrc, sequence: UInt16(truncatingIfNeeded: info.sequence),
-        timestamp: info.timestamp,
-        frameCount: frameCount, sampleRate: info.sample_rate, now: now)
-      extended = extend(UInt16(truncatingIfNeeded: info.sequence))
-    }
-    if pending[extended] != nil {
-      duplicatePackets += 1
-      return
-    }
-    if let highestSequence, extended < highestSequence { reorderedPackets += 1 }
-    highestSequence = max(highestSequence ?? extended, extended)
-    pending[extended] = Packet(timestamp: info.timestamp, frameCount: frameCount, samples: samples)
-  }
-
-  mutating func popReady(now: UInt64) -> [Float32]? {
-    guard let deadline = nextDeadline, now >= deadline,
-      let sequence = expectedSequence
-    else { return nil }
-
-    expectedSequence = sequence + 1
-    nextDeadline = deadline + packetPeriodNanoseconds
-    if let packet = pending.removeValue(forKey: sequence) {
-      expectedTimestamp = packet.timestamp &+ UInt32(packet.frameCount)
-      return packet.samples
-    }
-    expectedTimestamp &+= UInt32(framesPerPacket)
-    concealedFrames += UInt64(framesPerPacket)
-    return [Float32](repeating: 0, count: framesPerPacket * channelCount)
-  }
-
-  private mutating func reset(
-    ssrc: UInt32, sequence: UInt16, timestamp: UInt32, frameCount: Int, sampleRate: UInt32,
-    now: UInt64
-  ) {
-    self.ssrc = ssrc
-    pending.removeAll(keepingCapacity: true)
-    expectedSequence = UInt64(sequence)
-    highestSequence = nil
-    expectedTimestamp = timestamp
-    framesPerPacket = frameCount
-    packetPeriodNanoseconds = max(1, UInt64(frameCount) * 1_000_000_000 / UInt64(sampleRate))
-    nextDeadline = now + delayNanoseconds
-  }
-
-  private func extend(_ sequence: UInt16) -> UInt64 {
-    guard let highestSequence else { return UInt64(sequence) }
-    let cycle = highestSequence & ~0xFFFF
-    let candidate = cycle | UInt64(sequence)
-    if candidate + 0x8000 < highestSequence { return candidate + 0x1_0000 }
-    if candidate > highestSequence + 0x8000 { return cycle == 0 ? 0 : candidate - 0x1_0000 }
-    return candidate
+    return nil
   }
 }
 
@@ -436,7 +361,6 @@ struct ObservedAceFrameShape: Equatable {
 }
 
 final class CaptureController: @unchecked Sendable {
-  private static let maximumChannelCount = 64
 
   private let queue = DispatchQueue(label: "org.opensoundcard.manager.capture")
   private let aceTransmitController = AceTransmitController()
@@ -492,11 +416,10 @@ final class CaptureController: @unchecked Sendable {
       }
     }
 
-    mutating func observeAes67(_ decode: Aes67DecodeOutcome) {
+    mutating func observeAes67(_ result: OscProtocolResult) {
       packetCount += 1
-      decodedFrameCount += UInt64(decode.info?.frameCount ?? 0)
-      if let error = decode.error, error != .ok { lastDecodeError = error.displayName }
-      if decode.unsupported { aes67UnsupportedStreamCount += 1 }
+      if result != .ok { lastDecodeError = result.displayName }
+      if result == .unsupportedFrameShape { aes67UnsupportedStreamCount += 1 }
     }
 
     mutating func updateAes67Control(_ control: Aes67ControlHandle?) {
@@ -509,16 +432,35 @@ final class CaptureController: @unchecked Sendable {
       aes67RtpLossCount = snapshot.rtpLossCount
       aes67RtpJitterSamples = snapshot.rtpJitterSamples
       aes67SequenceResetCount = snapshot.rtpSequenceResetCount
-      aes67SelectedStream =
-        CaptureController.selectedAes67Stream(control)
-        .map(CaptureController.discoveredStreamText) ?? "Waiting"
+      if let stream = CaptureController.selectedAes67Stream(control) {
+        if snapshot.selected_stream_count > 1 {
+          let peer = CaptureController.ipv4AddressText(stream.source_ip)
+          aes67SelectedStream =
+            "\(peer) · \(snapshot.selected_stream_count) × \(stream.channelCount) ch · \(stream.sample_rate / 1000) kHz"
+        } else {
+          aes67SelectedStream = CaptureController.discoveredStreamText(stream)
+        }
+      } else {
+        aes67SelectedStream = "Waiting"
+      }
     }
 
-    mutating func updateJitter(_ jitter: Aes67PcmJitterBuffer) {
-      aes67LatePacketCount = jitter.latePackets
-      aes67DuplicatePacketCount = jitter.duplicatePackets
-      aes67ReorderedPacketCount = jitter.reorderedPackets
-      aes67ConcealedFrameCount = jitter.concealedFrames
+    mutating func drainAes67(
+      _ control: Aes67ControlHandle, now: UInt64,
+      pcm: inout [Float32], bridge: PCMBridge
+    ) {
+      var stats = OscAes67PlayoutStats()
+      let capacity = UInt(pcm.count)
+      while true {
+        let frames = osc_aes67_playout(control, now, &pcm, capacity, &stats)
+        guard frames > 0 else { break }
+        bridge.write(pcm, frames: UInt32(frames))
+      }
+      decodedFrameCount = stats.decoded_frames
+      aes67LatePacketCount = stats.late_packets
+      aes67DuplicatePacketCount = stats.duplicate_packets
+      aes67ReorderedPacketCount = stats.reordered_packets
+      aes67ConcealedFrameCount = stats.concealed_frames
     }
   }
 
@@ -548,7 +490,7 @@ final class CaptureController: @unchecked Sendable {
       }
 
       let channelCount =
-        profile == .aceClassic ? Self.maximumChannelCount : Self.clampedChannelCount(channelCount)
+        profile == .aceClassic ? 64 : Int(ChannelCountSetting(value: channelCount).value)
       let runID = UUID()
       self.activeRunID = runID
       self.cancelledRunIDs.remove(runID)
@@ -614,10 +556,12 @@ final class CaptureController: @unchecked Sendable {
         filter = "udp and (ip multicast or port 319 or port 320 or port 9875)"
       }
       let pcapLibrary = try PcapLibrary.shared
-      let pcap = try pcapLibrary.openLive(interfaceName: interfaceName)
+      let pcap = try pcapLibrary.openLive(
+        interfaceName: interfaceName,
+        timeoutMs: profile == .aes67 ? 1 : 10)
       defer { pcapLibrary.close(pcap) }
       try pcapLibrary.setFilter(handle: pcap, expression: filter)
-      let pcmBridge = PCMBridgeWriter()
+      let pcmBridge = try PCMBridge(.capture, channels: channelCount)
       let sourceMac = Self.parseMacAddress(sourceMacAddress)
       let sourceIp = Self.ipv4AddressValue(sourceIpAddress) ?? 0
       let interfaceMtu =
@@ -628,15 +572,14 @@ final class CaptureController: @unchecked Sendable {
         guard sourceIp != 0 else {
           throw PcapError.openFailed("AES67 requires an interface with an IPv4 address.")
         }
-        let samplesPerPacket = osc_aes67_l24_samples_per_packet(
-          aes67Rate.streamFlags, UInt32(channelCount), interfaceMtu)
-        guard samplesPerPacket > 0 else {
+        guard
+          let layout = Aes67Layout(
+            rate: aes67Rate, channels: UInt32(channelCount), mtu: interfaceMtu)
+        else {
           throw Aes67TransmitError.mtuTooSmall(Int(interfaceMtu), channelCount)
         }
-        let txStream = Self.defaultAes67TxStreamConfig(
-          sourceIp: sourceIp, sourceMac: sourceMac, channelCount: channelCount,
-          samplesPerPacket: samplesPerPacket, rate: aes67Rate)
-        aes67Control = Self.createAes67Control(txStream: txStream)
+        aes67Control = Self.createAes67Control(
+          sourceIp: sourceIp, sourceMac: sourceMac, layout: layout)
         guard let aes67Control else { throw Aes67TransmitError.invalidControlHandle }
         aes67Session = Aes67Session(
           controlHandle: aes67Control,
@@ -647,7 +590,7 @@ final class CaptureController: @unchecked Sendable {
         }
         aes67TransmitController.start(
           interfaceName: interfaceName,
-          txStream: txStream,
+          layout: layout,
           mtu: Int(interfaceMtu),
           controlAddress: UInt(bitPattern: aes67Control)
         ) { [weak self] snapshot in
@@ -664,7 +607,7 @@ final class CaptureController: @unchecked Sendable {
       }
       setRunCapturing(runID)
       var worker = CaptureWorkerSnapshot()
-      var jitter = Aes67PcmJitterBuffer(channelCount: channelCount)
+      var playout = [Float32](repeating: 0, count: Int(OSC_AES67_MAX_PACKET_FRAMES) * channelCount)
       var packetsUntilCancellationCheck = 256
       var lastPublish = DispatchTime.now().uptimeNanoseconds
 
@@ -672,21 +615,15 @@ final class CaptureController: @unchecked Sendable {
         captureLoop: while true {
           switch try PcapLibrary.shared.nextPacket(handle: pcap) {
           case .packet(let data):
-            if profile == .aes67 {
-              let decode = Self.decodedAes67Packet(
-                from: data,
-                controlHandle: aes67Control,
-                sourceMac: sourceMac,
-                sourceIp: sourceIp,
-                channelCount: channelCount
-              )
+            if let aes67Control {
               let now = DispatchTime.now().uptimeNanoseconds
-              if let decodedPCM = decode.samples, let info = decode.info {
-                jitter.push(decodedPCM, info: info, now: now)
+              let result = data.withUnsafeBytes { bytes in
+                osc_aes67_ingest(
+                  aes67Control, bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), now
+                )
               }
-              while let playout = jitter.popReady(now: now) { pcmBridge.write(playout) }
-              worker.updateJitter(jitter)
-              worker.observeAes67(decode)
+              worker.observeAes67(result)
+              worker.drainAes67(aes67Control, now: now, pcm: &playout, bridge: pcmBridge)
             } else {
               let decode = Self.decodedPcmFrame(
                 from: data,
@@ -721,10 +658,10 @@ final class CaptureController: @unchecked Sendable {
               lastPublish = now
             }
           case .timeout:
-            if profile == .aes67 {
-              let now = DispatchTime.now().uptimeNanoseconds
-              while let playout = jitter.popReady(now: now) { pcmBridge.write(playout) }
-              worker.updateJitter(jitter)
+            if let aes67Control {
+              worker.drainAes67(
+                aes67Control, now: DispatchTime.now().uptimeNanoseconds, pcm: &playout,
+                bridge: pcmBridge)
             }
             if stopRequested(runID) {
               break captureLoop
@@ -772,8 +709,8 @@ final class CaptureController: @unchecked Sendable {
       throw PcapError.openFailed(Self.tunnelMessage(message))
     }
     defer { osc_tunnel_stop(session) }
-    let capture = PCMBridgeWriter()
-    let playback = OutputPCMBridgeReader()
+    let capture = try PCMBridge(.capture, channels: channelCount)
+    let playback = try PCMBridge(.playback, channels: channelCount)
     let frames = 48
     let count = UInt(frames * channelCount)
     var input = [Float32](repeating: 0, count: Int(count))
@@ -917,25 +854,10 @@ final class CaptureController: @unchecked Sendable {
     }
   }
 
-  private static func clampedChannelCount(_ channelCount: UInt32) -> Int {
-    let allowed = [2, 8, 16, 32, 64]
-    if allowed.contains(Int(channelCount)) {
-      return Int(channelCount)
-    }
-    return maximumChannelCount
-  }
-
   private struct DecodeOutcome {
     var samples: [Float32]?
     var info: OscProtocolFrameInfo?
     var error: OscProtocolResult?
-  }
-
-  private struct Aes67DecodeOutcome {
-    var samples: [Float32]?
-    var info: OscAes67PacketInfo?
-    var error: OscProtocolResult?
-    var unsupported = false
   }
 
   private static func decodedPcmFrame(
@@ -970,95 +892,36 @@ final class CaptureController: @unchecked Sendable {
     return DecodeOutcome(samples: samples, info: info, error: nil)
   }
 
-  private static func decodedAes67Packet(
-    from data: Data,
-    controlHandle: Aes67ControlHandle?,
-    sourceMac: [UInt8],
-    sourceIp: UInt32,
-    channelCount: Int
-  ) -> Aes67DecodeOutcome {
-    let accepted = data.withUnsafeBytes { bytes in
-      osc_aes67_control_observe_rtp(
-        controlHandle,
-        bytes.bindMemory(to: UInt8.self).baseAddress,
-        UInt(data.count)
-      )
-    }
-
-    guard accepted, let selected = selectedAes67Stream(controlHandle) else {
-      return Aes67DecodeOutcome(samples: nil, info: nil, error: nil, unsupported: false)
-    }
-
-    let channels = Int(selected.channelCount)
-    guard channels > 0, channels <= maximumChannelCount,
-      let rate = Aes67SampleRate(rawValue: selected.sample_rate)
-    else {
-      return Aes67DecodeOutcome(
-        samples: nil, info: nil, error: .unsupportedFrameShape, unsupported: true)
-    }
-
-    var config = aes67StreamConfig(
-      from: selected,
-      rate: rate,
-      sourceMac: sourceMac,
-      sourceIp: sourceIp,
+  private static func createAes67Control(sourceIp: UInt32, sourceMac: [UInt8], layout: Aes67Layout)
+    -> Aes67ControlHandle?
+  {
+    let stream = OscAes67StreamConfig(
+      struct_size: UInt32(MemoryLayout<OscAes67StreamConfig>.size),
+      encoding: Aes67Encoding.l24.rawValue,
+      channel_count: layout.width,
+      samples_per_packet: layout.frames,
+      payload_type: 97,
+      ssrc: defaultAes67Ssrc(sourceMac: sourceMac, sourceIp: sourceIp),
       sequence: 0,
-      timestamp: 0
+      timestamp: 0,
+      src_ip: sourceIp,
+      dst_ip: 0xEF45_0002,
+      src_port: 5004,
+      dst_port: 5004,
+      vlan_tci: 0,
+      flags: layout.rate.streamFlags,
+      ttl: 32,
+      src_mac: macTuple(sourceMac),
+      reserved: 0
     )
-    let bytesPerSample = max(2, Int(selected.encoding.rawValue) / 8)
-    var samples = [Float32](
-      repeating: 0,
-      count: max(channels, data.count / bytesPerSample)
-    )
-    var info = OscAes67PacketInfo()
-    let resultValue = data.withUnsafeBytes { bytes in
-      samples.withUnsafeMutableBufferPointer { output in
-        osc_aes67_decode_packet(
-          &config,
-          bytes.bindMemory(to: UInt8.self).baseAddress,
-          UInt(data.count),
-          output.baseAddress,
-          UInt(output.count),
-          &info
-        )
-      }
-    }
-    let result = resultValue
-    guard result == .ok else {
-      return Aes67DecodeOutcome(
-        samples: nil,
-        info: nil,
-        error: result,
-        unsupported: result == .unsupportedFrameShape
-      )
-    }
-
-    let wireChannels = Int(info.channelCount)
-    let copiedChannels = min(wireChannels, channelCount)
-    let sampleCount = Int(info.frameCount) * wireChannels
-    samples.removeSubrange(sampleCount..<samples.count)
-    if wireChannels != channelCount {
-      var extracted = [Float32](repeating: 0, count: Int(info.frameCount) * channelCount)
-      for frame in 0..<Int(info.frameCount) {
-        let source = frame * wireChannels
-        let destination = frame * channelCount
-        extracted[destination..<(destination + copiedChannels)] =
-          samples[source..<(source + copiedChannels)]
-      }
-      samples = extracted
-    }
-    return Aes67DecodeOutcome(samples: samples, info: info, error: nil)
-  }
-
-  private static func createAes67Control(txStream: OscAes67StreamConfig) -> Aes67ControlHandle? {
     var config = OscAes67ControlConfig(
       struct_size: UInt32(MemoryLayout<OscAes67ControlConfig>.size),
-      interface_ip: txStream.srcIp,
-      interface_mac: txStream.src_mac,
-      channel_count: txStream.channelCount,
+      interface_ip: sourceIp,
+      interface_mac: stream.src_mac,
+      channel_count: layout.channels,
       flags: 1 | 2 | 4,
       rtsp_port: 8554,
-      tx_stream: txStream
+      tx_stream: stream
     )
     return osc_aes67_control_create(&config)
   }
@@ -1081,64 +944,6 @@ final class CaptureController: @unchecked Sendable {
     }
     var snapshot = OscAes67ControlSnapshot()
     return osc_aes67_control_snapshot(controlHandle, &snapshot) ? snapshot : nil
-  }
-
-  private static func defaultAes67TxStreamConfig(
-    sourceIp: UInt32,
-    sourceMac: [UInt8],
-    channelCount: Int,
-    samplesPerPacket: UInt32,
-    rate: Aes67SampleRate
-  ) -> OscAes67StreamConfig {
-    OscAes67StreamConfig(
-      struct_size: UInt32(MemoryLayout<OscAes67StreamConfig>.size),
-      encoding: Aes67Encoding.l24.rawValue,
-      channel_count: UInt32(channelCount),
-      samples_per_packet: samplesPerPacket,
-      payload_type: 97,
-      ssrc: defaultAes67Ssrc(sourceMac: sourceMac, sourceIp: sourceIp),
-      sequence: 0,
-      timestamp: 0,
-      src_ip: sourceIp,
-      dst_ip: ipv4AddressValue("239.69.0.2") ?? 0xEF45_0002,
-      src_port: 5004,
-      dst_port: 5004,
-      vlan_tci: 0,
-      flags: rate.streamFlags,
-      ttl: 32,
-      src_mac: macTuple(sourceMac),
-      reserved: 0
-    )
-  }
-
-  private static func aes67StreamConfig(
-    from stream: OscAes67DiscoveredStream,
-    rate: Aes67SampleRate,
-    sourceMac: [UInt8],
-    sourceIp: UInt32,
-    sequence: UInt32,
-    timestamp: UInt32
-  ) -> OscAes67StreamConfig {
-    OscAes67StreamConfig(
-      struct_size: UInt32(MemoryLayout<OscAes67StreamConfig>.size),
-      encoding: stream.encoding.rawValue,
-      channel_count: stream.channelCount,
-      samples_per_packet: stream.samplesPerPacket == 0
-        ? rate.rawValue / 1000 : stream.samplesPerPacket,
-      payload_type: stream.payloadType,
-      ssrc: stream.ssrc,
-      sequence: sequence,
-      timestamp: timestamp,
-      src_ip: sourceIp,
-      dst_ip: stream.dstIp,
-      src_port: 5004,
-      dst_port: stream.dstPort,
-      vlan_tci: 0,
-      flags: rate.streamFlags,
-      ttl: 32,
-      src_mac: macTuple(sourceMac),
-      reserved: 0
-    )
   }
 
   private static func discoverySourceText(_ source: UInt32) -> String {
@@ -1342,7 +1147,7 @@ private final class AceTransmitController: @unchecked Sendable {
       defer {
         pcapLibrary.close(pcap)
       }
-      let outputBridge = OutputPCMBridgeReader()
+      let outputBridge = try PCMBridge(.playback, channels: channelCount)
       var sequence: UInt32 = 0
       var lastPublish = DispatchTime.now().uptimeNanoseconds
       var pacer = MonotonicPacketPacer(frames: 1, sampleRate: 48_000)
@@ -1396,7 +1201,10 @@ private final class AceTransmitController: @unchecked Sendable {
           )
         }
 
-        try pcapLibrary.inject(handle: pcap, frame: Data(outFrame.prefix(Int(outLen))))
+        try outFrame.withUnsafeBytes { bytes in
+          try pcapLibrary.inject(
+            handle: pcap, bytes: UnsafeRawBufferPointer(rebasing: bytes.prefix(Int(outLen))))
+        }
         sequence = sequence &+ 1
         worker.state = .transmitting
         worker.packetCount += 1
@@ -1530,7 +1338,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
 
   func start(
     interfaceName: String,
-    txStream: OscAes67StreamConfig,
+    layout: Aes67Layout,
     mtu: Int,
     controlAddress: UInt,
     onSnapshot: @escaping (Aes67TransmitSnapshot) -> Void
@@ -1557,7 +1365,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
       self.transmitLoop(
         runID: runID,
         interfaceName: interfaceName,
-        txStream: txStream,
+        layout: layout,
         mtu: mtu,
         controlAddress: controlAddress
       )
@@ -1583,7 +1391,7 @@ private final class Aes67TransmitController: @unchecked Sendable {
   private func transmitLoop(
     runID: UUID,
     interfaceName: String,
-    txStream: OscAes67StreamConfig,
+    layout: Aes67Layout,
     mtu: Int,
     controlAddress: UInt
   ) {
@@ -1597,19 +1405,16 @@ private final class Aes67TransmitController: @unchecked Sendable {
       defer {
         pcapLibrary.close(pcap)
       }
-      let outputBridge = OutputPCMBridgeReader()
-      var txConfig = txStream
-      let samplesPerPacket = Int(txStream.samplesPerPacket)
-      let channelCount = Int(txStream.channelCount)
-      let rate: Aes67SampleRate =
-        txStream.flags & UInt16(OSC_AES67_STREAM_FLAG_96_KHZ) != 0 ? .khz96 : .khz48
+      let channelCount = Int(layout.channels)
+      let outputBridge = try PCMBridge(.playback, channels: channelCount)
+      let samplesPerPacket = Int(layout.frames)
       var pacer = MonotonicPacketPacer(
-        frames: samplesPerPacket, sampleRate: Double(rate.rawValue))
+        frames: samplesPerPacket, sampleRate: Double(layout.rate.rawValue))
       var lastPublish = DispatchTime.now().uptimeNanoseconds
       var packetsUntilCancellationCheck = 0
       var worker = Aes67TransmitSnapshot(state: .announcing)
       var pcm = [Float32](repeating: 0, count: channelCount * samplesPerPacket)
-      var outFrame = [UInt8](repeating: 0, count: mtu)
+      var outFrame = [UInt8](repeating: 0, count: mtu * Int(layout.streams))
 
       while true {
         if packetsUntilCancellationCheck == 0 {
@@ -1624,39 +1429,25 @@ private final class Aes67TransmitController: @unchecked Sendable {
         }
         worker.outputBridgeAvailable = outputBridge.isAvailable
 
-        var outLen: UInt = 0
-        var info = OscAes67PacketInfo()
-        let result = pcm.withUnsafeBufferPointer { input in
-          outFrame.withUnsafeMutableBufferPointer { output in
-            osc_aes67_encode_packet(
-              &txConfig,
-              input.baseAddress,
-              UInt32(samplesPerPacket),
-              output.baseAddress,
-              UInt(output.count),
-              &outLen,
-              &info
+        let sampleCount = UInt(pcm.count)
+        let capacity = UInt(outFrame.count)
+        let length = Int(
+          osc_aes67_encode_block(controlHandle, pcm, sampleCount, &outFrame, capacity))
+        guard length > 0, length <= mtu else {
+          throw Aes67TransmitError.encodeFailed("Invalid stream layout or packet size")
+        }
+        try outFrame.withUnsafeBytes { bytes in
+          for stream in 0..<Int(layout.streams) {
+            let start = stream * length
+            try pcapLibrary.inject(
+              handle: pcap, bytes: UnsafeRawBufferPointer(rebasing: bytes[start..<(start + length)])
             )
           }
         }
-
-        guard result == .ok else {
-          throw Aes67TransmitError.encodeFailed(
-            result.displayName
-          )
-        }
-
-        try pcapLibrary.inject(handle: pcap, frame: Data(outFrame.prefix(Int(outLen))))
-        txConfig.sequence = (txConfig.sequence &+ 1) & 0xffff
-        txConfig.timestamp &+= txConfig.samplesPerPacket
         worker.state = .transmitting
-        worker.packetCount += 1
+        worker.packetCount += UInt64(layout.streams)
         let now = DispatchTime.now().uptimeNanoseconds
         if now &- lastPublish >= 100_000_000 {
-          if let snapshot = CaptureController.aes67ControlSnapshot(controlHandle) {
-            if snapshot.txMulticastIp != 0 { txConfig.dstIp = snapshot.txMulticastIp }
-            if snapshot.txPort != 0 { txConfig.dstPort = snapshot.txPort }
-          }
           publish(worker, runID: runID)
           lastPublish = now
         }
@@ -1733,186 +1524,132 @@ private enum Aes67TransmitError: LocalizedError {
   }
 }
 
-private final class OutputPCMBridgeReader {
-  private static let retryInterval: TimeInterval = 0.5
+/// At 128 channels a macOS FIFO can fill in 16 frames. A dedicated worker
+/// drains each direction independently of packet arrival and CoreAudio blocks.
+private final class PCMBridge {
+  enum Direction { case capture, playback }
 
-  private var fd: Int32 = -1
-  private var lastOpenAttempt = Date.distantPast
-  private var pendingBytes: [UInt8] = []
-  private var scratch = [UInt8](repeating: 0, count: 64 * 48 * MemoryLayout<Float32>.size)
+  private let worker: Worker
+  private let thread: Thread
 
-  var isAvailable: Bool {
-    fd >= 0
+  init(_ direction: Direction, channels: Int) throws {
+    let worker = try Worker(direction, channels: channels)
+    self.worker = worker
+    thread = Thread { worker.run() }
+    thread.name = "OpenSoundcard PCM \(direction)"
+    thread.qualityOfService = .userInteractive
+    thread.start()
   }
 
   deinit {
-    closeIfOpen()
+    thread.cancel()
+    worker.finished.wait()
   }
 
-  func readFrame(channelCount: Int) -> [Float32]? {
-    readFrames(channelCount: channelCount, frameCount: 1)
-  }
+  var isAvailable: Bool { worker.isAvailable }
 
-  func readFrames(channelCount: Int, frameCount: Int) -> [Float32]? {
-    guard channelCount > 0, openIfNeeded() else {
-      return nil
-    }
-
-    let frameBytes = channelCount * frameCount * MemoryLayout<Float32>.size
-    while pendingBytes.count < frameBytes {
-      let scratchCount = frameBytes - pendingBytes.count
-      var scratch = [UInt8](repeating: 0, count: scratchCount)
-      let bytesRead = scratch.withUnsafeMutableBytes { buffer in
-        Darwin.read(fd, buffer.baseAddress, scratchCount)
-      }
-
-      if bytesRead > 0 {
-        pendingBytes.append(contentsOf: scratch.prefix(bytesRead))
-        continue
-      }
-
-      let error = errno
-      if bytesRead == 0 || error == EAGAIN || error == EWOULDBLOCK {
-        return nil
-      }
-
-      if error == EINTR {
-        continue
-      }
-
-      closeIfOpen()
-      return nil
-    }
-
-    let frame = Array(pendingBytes.prefix(frameBytes))
-    pendingBytes.removeFirst(frameBytes)
-    return frame.withUnsafeBytes { bytes in
-      Array(bytes.bindMemory(to: Float32.self))
-    }
+  func write(_ samples: [Float32], frames: UInt32? = nil) {
+    let available = samples.count / worker.channels
+    let count = min(frames ?? UInt32(available), UInt32(available))
+    osc_engine_write_interleaved(worker.engine, samples, count)
   }
 
   func readFrames(into output: inout [Float32]) -> Bool {
-    guard !output.isEmpty, openIfNeeded() else { return false }
-    let byteCount = output.count * MemoryLayout<Float32>.size
-    while pendingBytes.count < byteCount {
-      let wanted = min(byteCount - pendingBytes.count, scratch.count)
-      let bytesRead = scratch.withUnsafeMutableBytes {
-        Darwin.read(fd, $0.baseAddress, wanted)
-      }
-      if bytesRead > 0 {
-        pendingBytes.append(contentsOf: scratch.prefix(bytesRead))
-      } else if bytesRead < 0 && errno == EINTR {
-        continue
-      } else {
-        if bytesRead < 0 && errno != EAGAIN && errno != EWOULDBLOCK { closeIfOpen() }
-        return false
-      }
-    }
-    output.withUnsafeMutableBytes { destination in
-      pendingBytes.withUnsafeBytes { source in
-        destination.baseAddress?.copyMemory(from: source.baseAddress!, byteCount: byteCount)
-      }
-    }
-    pendingBytes.removeFirst(byteCount)
-    return true
+    let frames = UInt32(output.count / worker.channels)
+    guard worker.queued >= frames else { return false }
+    return osc_engine_read_interleaved(worker.engine, &output, frames) == frames
   }
 
-  private func openIfNeeded() -> Bool {
-    if fd >= 0 {
-      return true
+  // One producer and one consumer access each SPSC ring. Only the worker
+  // thread owns the descriptor and the pending bytes.
+  private final class Worker: @unchecked Sendable {
+    let finished = DispatchSemaphore(value: 0)
+    let channels: Int
+    let engine: UnsafeMutableRawPointer
+    private let direction: Direction
+    private let lock = NSLock()
+    private var connected = false
+
+    var isAvailable: Bool { lock.withLock { connected } }
+
+    var queued: UInt32 {
+      var status = OscStatusSnapshot()
+      osc_engine_get_status(engine, &status)
+      return UInt32(status.write_index &- status.read_index)
     }
 
-    let now = Date()
-    guard now.timeIntervalSince(lastOpenAttempt) >= Self.retryInterval else {
-      return false
-    }
-    lastOpenAttempt = now
-
-    fd = OpenSoundcardIPC.openFifo("output_pcm_bridge", flags: O_RDONLY | O_NONBLOCK)
-    if fd < 0 {
-      fd = -1
-      return false
-    }
-
-    return true
-  }
-
-  private func closeIfOpen() {
-    if fd >= 0 {
-      Darwin.close(fd)
-      fd = -1
-    }
-  }
-}
-
-private final class PCMBridgeWriter {
-  private static let retryInterval: TimeInterval = 0.5
-
-  private var fd: Int32 = -1
-  private var lastOpenAttempt = Date.distantPast
-
-  deinit {
-    closeIfOpen()
-  }
-
-  func write(_ samples: [Float32]) {
-    guard openIfNeeded() else {
-      return
-    }
-
-    samples.withUnsafeBytes { buffer in
-      guard var cursor = buffer.baseAddress else {
-        return
+    init(_ direction: Direction, channels: Int) throws {
+      self.channels = channels
+      self.direction = direction
+      guard let engine = osc_engine_create(UInt32(channels), 2048, 96_000) else {
+        throw PcapError.openFailed("Cannot allocate the PCM bridge buffer")
       }
+      self.engine = engine
+    }
 
-      var remaining = buffer.count
-      while remaining > 0 {
-        let written = Darwin.write(fd, cursor, remaining)
-        if written > 0 {
-          remaining -= written
-          cursor = cursor.advanced(by: written)
+    deinit { osc_engine_destroy(engine) }
+
+    func run() {
+      defer { finished.signal() }
+      let capture = direction == .capture
+      let name = capture ? "pcm_bridge" : "output_pcm_bridge"
+      let flags = (capture ? O_WRONLY : O_RDONLY) | O_NONBLOCK
+      var scratch = [Float32](repeating: 0, count: channels * 256)
+      while !Thread.current.isCancelled {
+        let fd = OpenSoundcardIPC.openFifo(name, flags: flags)
+        guard fd >= 0 else {
+          usleep(10_000)
           continue
         }
-
-        let error = errno
-        if error == EINTR {
-          continue
+        lock.withLock { connected = true }
+        scratch.withUnsafeMutableBytes { bytes in
+          guard let base = bytes.baseAddress else { return }
+          let floats = base.assumingMemoryBound(to: Float32.self)
+          let frameBytes = channels * MemoryLayout<Float32>.stride
+          var pending = 0
+          var offset = 0
+          var pipe = pollfd(fd: fd, events: Int16(capture ? POLLOUT : POLLIN), revents: 0)
+          while !Thread.current.isCancelled {
+            if capture && pending == 0 {
+              let count = min(queued, 256)
+              if count == 0 {
+                usleep(100)
+                continue
+              }
+              pending = Int(osc_engine_read_interleaved(engine, floats, count)) * frameBytes
+              offset = 0
+            }
+            let n =
+              capture
+              ? Darwin.write(fd, base.advanced(by: offset), pending)
+              : Darwin.read(fd, base.advanced(by: pending), bytes.count - pending)
+            if n > 0 {
+              if capture {
+                offset += n
+                pending -= n
+              } else {
+                pending += n
+                let frames = pending / frameBytes
+                if frames > 0 {
+                  osc_engine_write_interleaved(engine, floats, UInt32(frames))
+                  pending -= frames * frameBytes
+                  if pending > 0 { memmove(base, base.advanced(by: frames * frameBytes), pending) }
+                }
+              }
+            } else if n == 0 {
+              // A new HAL writer always starts on a frame boundary.
+              pending = 0
+              usleep(500)
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+              _ = Darwin.poll(&pipe, 1, 5)
+            } else if errno != EINTR {
+              break
+            }
+          }
         }
-
-        if error == EPIPE || error == ENXIO || error == EBADF {
-          closeIfOpen()
-        }
-        break
+        lock.withLock { connected = false }
+        Darwin.close(fd)
       }
-    }
-  }
-
-  private func openIfNeeded() -> Bool {
-    if fd >= 0 {
-      return true
-    }
-
-    let now = Date()
-    guard now.timeIntervalSince(lastOpenAttempt) >= Self.retryInterval else {
-      return false
-    }
-    lastOpenAttempt = now
-
-    fd = OpenSoundcardIPC.openFifo("pcm_bridge", flags: O_WRONLY | O_NONBLOCK)
-    if fd < 0 {
-      fd = -1
-      return false
-    }
-
-    _ = fcntl(fd, F_SETNOSIGPIPE, 1)
-
-    return true
-  }
-
-  private func closeIfOpen() {
-    if fd >= 0 {
-      Darwin.close(fd)
-      fd = -1
     }
   }
 }
@@ -2202,11 +1939,11 @@ final class PcapLibrary {
     return interfaces
   }
 
-  func openLive(interfaceName: String) throws -> PcapHandle {
+  func openLive(interfaceName: String, timeoutMs: Int32 = 10) throws -> PcapHandle {
     var errbuf = [CChar](repeating: 0, count: 256)
     let handle = interfaceName.withCString { namePointer in
       errbuf.withUnsafeMutableBufferPointer { buffer in
-        openLivePointer(namePointer, 65535, 1, 10, buffer.baseAddress)
+        openLivePointer(namePointer, 65535, 1, timeoutMs, buffer.baseAddress)
       }
     }
 
@@ -2243,11 +1980,12 @@ final class PcapLibrary {
   }
 
   func inject(handle: PcapHandle, frame: Data) throws {
-    let sent = frame.withUnsafeBytes { bytes in
-      injectPointer(handle, bytes.baseAddress, frame.count)
-    }
+    try frame.withUnsafeBytes { try inject(handle: handle, bytes: $0) }
+  }
 
-    guard sent == frame.count else {
+  func inject(handle: PcapHandle, bytes: UnsafeRawBufferPointer) throws {
+    let sent = injectPointer(handle, bytes.baseAddress, bytes.count)
+    guard sent == bytes.count else {
       throw PcapError.injectFailed(errorString(handle))
     }
   }

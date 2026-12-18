@@ -301,46 +301,6 @@ extension OscProtocolFrameInfo {
   var vlanTci: UInt16 { vlan_tci }
 }
 
-extension OscAes67StreamConfig {
-  var channelCount: UInt32 {
-    get { channel_count }
-    set { channel_count = newValue }
-  }
-  var samplesPerPacket: UInt32 {
-    get { samples_per_packet }
-    set { samples_per_packet = newValue }
-  }
-  var payloadType: UInt32 {
-    get { payload_type }
-    set { payload_type = newValue }
-  }
-  var srcIp: UInt32 {
-    get { src_ip }
-    set { src_ip = newValue }
-  }
-  var dstIp: UInt32 {
-    get { dst_ip }
-    set { dst_ip = newValue }
-  }
-  var srcPort: UInt16 {
-    get { src_port }
-    set { src_port = newValue }
-  }
-  var dstPort: UInt16 {
-    get { dst_port }
-    set { dst_port = newValue }
-  }
-  var vlanTci: UInt16 {
-    get { vlan_tci }
-    set { vlan_tci = newValue }
-  }
-}
-
-extension OscAes67PacketInfo {
-  var channelCount: UInt32 { channel_count }
-  var frameCount: UInt32 { frame_count }
-}
-
 extension OscAes67ControlSnapshot {
   var discoverySource: UInt32 { discovery_source }
   var sapState: UInt32 { sap_state }
@@ -355,8 +315,6 @@ extension OscAes67ControlSnapshot {
   var rtpLossCount: UInt64 { rtp_loss_count }
   var rtpSequenceResetCount: UInt64 { rtp_sequence_reset_count }
   var rtpJitterSamples: Double { rtp_jitter_samples }
-  var txMulticastIp: UInt32 { tx_multicast_ip }
-  var txPort: UInt16 { tx_port }
 }
 
 extension OscAes67DiscoveredStream {
@@ -444,6 +402,7 @@ enum OpenSoundcardFFISmokeTest {
       && MemoryLayout<OscStageboxIdentityVariant>.size == 64
       && MemoryLayout<OscStageboxConsoleResponse>.size == 12
       && MemoryLayout<OscAes67StreamConfig>.size == 56
+      && MemoryLayout<OscAes67PlayoutStats>.size == 40
       && MemoryLayout<OscAes67PacketInfo>.size == 64
       && MemoryLayout<OscAes67ControlConfig>.size == 84
       && MemoryLayout<OscAes67ControlSnapshot>.size == 112

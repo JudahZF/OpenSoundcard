@@ -20,6 +20,9 @@ const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
 const LISTEN_TICK: Duration = Duration::from_millis(500);
 const DISCOVERY_STALE_AFTER: Duration = Duration::from_secs(90);
 const RTP_JITTER_ALPHA: f64 = 1.0 / 16.0;
+/// Most flows one device direction is split into (128 channels at 32 wide).
+pub const MAX_LANES: usize = 4;
+const MAX_RETIRED_SDPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DiscoverySource {
@@ -181,6 +184,8 @@ impl ControlConfig {
 pub struct ControlSnapshot {
     pub running: bool,
     pub selected_stream: Option<DiscoveredStream>,
+    /// Receive lanes in use; 1 for a single flow, 0 when nothing is selected.
+    pub selected_lane_count: usize,
     pub discovered_count: usize,
     pub discovery_source: DiscoverySource,
     pub sap_running: bool,
@@ -226,15 +231,20 @@ struct State {
     discovered_by_flow: HashMap<(Ipv4Addr, u16), DiscoveredStream>,
     observed_fallback: Option<DiscoveredStream>,
     ptp: PtpTracker,
-    rtp_health: RtpHealth,
-    tx_stream: StreamConfig,
-    local_sdp: String,
+    /// Cached receive selection, rebuilt only when discovery changes so the
+    /// per-packet path never sorts. Lane 0 is the single-flow selection.
+    rx_lanes: Vec<DiscoveredStream>,
+    lane_health: [RtpHealth; MAX_LANES],
+    /// Ordered transmit lanes (1..=MAX_LANES); lane 0 is the single flow.
+    tx_streams: Vec<StreamConfig>,
+    local_sdps: Vec<String>,
+    /// SDPs replaced by a group move, still to be withdrawn over SAP.
+    retired_sdps: Vec<String>,
 }
 
 impl State {
     fn new(config: &ControlConfig) -> Self {
-        let local_sdp = local_audio_stream(config).to_sdp();
-        Self {
+        let mut state = Self {
             running: false,
             sap_running: false,
             mdns_running: false,
@@ -242,10 +252,16 @@ impl State {
             discovered_by_flow: HashMap::new(),
             observed_fallback: None,
             ptp: PtpTracker::default(),
-            rtp_health: RtpHealth::default(),
-            tx_stream: config.tx_stream,
-            local_sdp,
-        }
+            rx_lanes: Vec::new(),
+            lane_health: [RtpHealth::default(); MAX_LANES],
+            tx_streams: tx_lanes(config),
+            local_sdps: Vec::new(),
+            retired_sdps: Vec::new(),
+        };
+        state.resolve_tx_conflict();
+        state.local_sdps = local_sdps(&state.tx_streams);
+        state.retired_sdps.clear();
+        state
     }
 
     fn upsert(&mut self, stream: AudioStream, source_ip: Ipv4Addr, source: DiscoverySource) {
@@ -275,36 +291,135 @@ impl State {
         entry.discovery_sources |= source.bits();
         entry.last_seen = Instant::now();
         self.resolve_tx_conflict();
+        self.refresh_rx();
     }
 
     fn remove(&mut self, stream: &AudioStream) {
-        self.discovered_by_flow
-            .remove(&(stream.dst_addr, stream.dst_port));
+        if self
+            .discovered_by_flow
+            .remove(&(stream.dst_addr, stream.dst_port))
+            .is_some()
+        {
+            self.refresh_rx();
+        }
     }
 
     fn expire(&mut self) {
         let now = Instant::now();
+        let before = self.discovered_by_flow.len();
         self.discovered_by_flow
             .retain(|_, stream| now.duration_since(stream.last_seen) < DISCOVERY_STALE_AFTER);
+        if self.discovered_by_flow.len() != before {
+            self.refresh_rx();
+        }
     }
 
-    fn selected_stream(&self) -> Option<DiscoveredStream> {
+    fn rx_template(&self) -> StreamConfig {
+        self.tx_streams[0]
+    }
+
+    fn best_single(&self) -> Option<DiscoveredStream> {
+        let rate = self.rx_template().sample_rate.hz();
         self.discovered_by_flow
             .values()
-            .filter(|stream| stream.stream.sample_rate == self.tx_stream.sample_rate.hz())
-            .min_by_key(|stream| {
+            .filter(|stream| {
+                stream.stream.sample_rate == rate
+                    && (self.tx_streams.len() == 1
+                        || (stream.stream.channels <= self.rx_template().channel_count
+                            && split_channel_range(&stream.session_name).1.is_none()))
+            })
+            .min_by(|left, right| {
                 (
-                    priority(stream.discovery_sources),
-                    stream.session_name.clone(),
-                    stream.source_ip,
+                    priority(left.discovery_sources),
+                    &left.session_name,
+                    left.source_ip,
                 )
+                    .cmp(&(
+                        priority(right.discovery_sources),
+                        &right.session_name,
+                        right.source_ip,
+                    ))
             })
             .cloned()
             .or_else(|| self.observed_fallback.clone())
     }
 
+    /// Only select complete sets. A missing announcement must never shift
+    /// the channels of later streams into the missing range.
+    fn coherent_set(&self) -> Option<Vec<DiscoveredStream>> {
+        let template = self.rx_template();
+        let count = self.tx_streams.len();
+        let mut groups: HashMap<(Ipv4Addr, &str, &str), Vec<&DiscoveredStream>> = HashMap::new();
+        for stream in self.discovered_by_flow.values().filter(|stream| {
+            stream.stream.sample_rate == template.sample_rate.hz()
+                && stream.stream.channels == template.channel_count
+                && stream.stream.samples_per_packet() == template.samples_per_packet
+        }) {
+            let (set_name, _) = split_channel_range(&stream.session_name);
+            groups
+                .entry((stream.source_ip, stream.stream.encoding.name(), set_name))
+                .or_default()
+                .push(stream);
+        }
+        let width = u32::from(template.channel_count);
+        groups
+            .into_iter()
+            .filter_map(|(key, mut lanes)| {
+                if lanes.len() < count {
+                    return None;
+                }
+                lanes.sort_by_key(|stream| {
+                    (
+                        split_channel_range(&stream.session_name).1,
+                        stream.stream.session_id,
+                        flow_key(stream),
+                    )
+                });
+                lanes.truncate(count);
+                let named = split_channel_range(&lanes[0].session_name).1.is_some();
+                for (index, lane) in lanes.iter().enumerate() {
+                    let first = index as u32 * width + 1;
+                    if split_channel_range(&lane.session_name).1
+                        != named.then_some((first, first + width - 1))
+                    {
+                        return None;
+                    }
+                }
+                let rank = lanes
+                    .iter()
+                    .map(|lane| priority(lane.discovery_sources))
+                    .min();
+                Some(((rank, key), lanes))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, lanes)| lanes.into_iter().cloned().collect())
+    }
+
+    fn select_lanes(&self) -> Vec<DiscoveredStream> {
+        if self.tx_streams.len() > 1 {
+            if let Some(lanes) = self.coherent_set() {
+                return lanes;
+            }
+        }
+        self.best_single().into_iter().collect()
+    }
+
+    fn refresh_rx(&mut self) {
+        let lanes = self.select_lanes();
+        for (index, lane) in lanes.iter().enumerate() {
+            let same = self
+                .rx_lanes
+                .get(index)
+                .is_some_and(|old| flow_key(old) == flow_key(lane));
+            if !same {
+                self.lane_health[index].restart();
+            }
+        }
+        self.rx_lanes = lanes;
+    }
+
     fn snapshot(&self) -> ControlSnapshot {
-        let selected = self.selected_stream();
+        let selected = self.rx_lanes.first().cloned();
         let discovery_source = selected
             .as_ref()
             .map(|stream| {
@@ -317,9 +432,11 @@ impl State {
                 }
             })
             .unwrap_or_default();
+        let health = &self.lane_health[..self.rx_lanes.len().max(1)];
         ControlSnapshot {
             running: self.running,
             selected_stream: selected,
+            selected_lane_count: self.rx_lanes.len(),
             discovered_count: self.discovered_by_flow.len()
                 + usize::from(self.observed_fallback.is_some()),
             discovery_source,
@@ -327,27 +444,73 @@ impl State {
             mdns_running: self.mdns_running,
             rtsp_running: self.rtsp_running,
             ptp: self.ptp.status(),
-            rtp_loss_count: self.rtp_health.loss_count,
-            rtp_sequence_reset_count: self.rtp_health.sequence_reset_count,
-            rtp_timestamp_jump_count: self.rtp_health.timestamp_jump_count,
-            rtp_jitter_samples: self.rtp_health.jitter_samples,
-            tx_stream: self.tx_stream,
+            rtp_loss_count: health.iter().map(|lane| lane.loss_count).sum(),
+            rtp_sequence_reset_count: health.iter().map(|lane| lane.sequence_reset_count).sum(),
+            rtp_timestamp_jump_count: health.iter().map(|lane| lane.timestamp_jump_count).sum(),
+            rtp_jitter_samples: health
+                .iter()
+                .map(|lane| lane.jitter_samples)
+                .fold(0.0, f64::max),
+            tx_stream: self.tx_streams[0],
         }
     }
 
+    /// Moves any TX lane whose group another stream or an earlier lane uses.
+    /// Earlier lanes keep their group; only the colliding lane moves.
     fn resolve_tx_conflict(&mut self) {
-        // A stream at a different rate still owns its multicast group.
-        let in_use = |candidate| {
-            self.discovered_by_flow
-                .values()
-                .chain(self.observed_fallback.iter())
-                .any(|stream| stream.stream.dst_addr == candidate)
-        };
-        if !in_use(self.tx_stream.dst_ip) {
-            return;
+        let mut changed = false;
+        for lane in 0..self.tx_streams.len() {
+            let current = self.tx_streams[lane].dst_ip;
+            // A stream at a different rate still owns its multicast group.
+            let discovered = |candidate| {
+                self.discovered_by_flow
+                    .values()
+                    .chain(self.observed_fallback.iter())
+                    .any(|stream| {
+                        // Simultaneous OpenSoundcard starts must not chase each
+                        // other through identical groups. Only the lower IP moves.
+                        let same_peer = split_channel_range(&stream.session_name).0
+                            == crate::DEFAULT_SESSION_NAME;
+                        stream.stream.dst_addr == candidate
+                            && (candidate != current
+                                || !same_peer
+                                || self.tx_streams[lane].src_ip < stream.source_ip)
+                    })
+            };
+            let earlier = |candidate| {
+                self.tx_streams[..lane]
+                    .iter()
+                    .any(|tx| tx.dst_ip == candidate)
+            };
+            if !discovered(current) && !earlier(current) {
+                continue;
+            }
+            let others = |candidate| {
+                self.tx_streams
+                    .iter()
+                    .enumerate()
+                    .any(|(index, tx)| index != lane && tx.dst_ip == candidate)
+            };
+            let next = next_free_multicast(current, |candidate| {
+                discovered(candidate) || others(candidate)
+            });
+            self.tx_streams[lane].dst_ip = next;
+            changed = true;
         }
-        self.tx_stream.dst_ip = next_free_multicast(self.tx_stream.dst_ip, in_use);
-        self.local_sdp = local_audio_stream_from_tx(self.tx_stream).to_sdp();
+        if changed {
+            let fresh = local_sdps(&self.tx_streams);
+            let old = std::mem::replace(&mut self.local_sdps, fresh);
+            self.retired_sdps.extend(old);
+            let excess = self.retired_sdps.len().saturating_sub(MAX_RETIRED_SDPS);
+            self.retired_sdps.drain(..excess);
+        }
+    }
+
+    fn rx_groups(&self) -> Vec<Ipv4Addr> {
+        self.rx_lanes
+            .iter()
+            .map(|lane| lane.stream.dst_addr)
+            .collect()
     }
 }
 
@@ -364,6 +527,13 @@ struct RtpHealth {
 }
 
 impl RtpHealth {
+    /// Forgets the last packet so a new flow on this lane is not counted as
+    /// loss; counters stay cumulative.
+    fn restart(&mut self) {
+        self.last_sequence = None;
+        self.last_timestamp = None;
+    }
+
     fn observe(&mut self, sequence: u16, timestamp: u32, samples_per_packet: u16) {
         self.packet_index = self.packet_index.wrapping_add(1);
         if let Some(last_sequence) = self.last_sequence {
@@ -427,7 +597,9 @@ impl Control {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut state) = self.state.lock() {
             if state.sap_running {
-                let _ = send_sap_delete(self.config.interface_ip, &state.local_sdp);
+                for sdp in &state.local_sdps {
+                    let _ = send_sap_delete(self.config.interface_ip, sdp);
+                }
             }
             state.running = false;
             state.sap_running = false;
@@ -458,11 +630,48 @@ impl Control {
         streams
     }
 
+    /// Receive lane 0, or the single selected flow.
     pub fn selected_stream(&self) -> Option<DiscoveredStream> {
-        self.state.lock().ok()?.selected_stream()
+        self.state.lock().ok()?.rx_lanes.first().cloned()
+    }
+
+    /// Ordered receive lanes; index matches [`Control::observe_lane`].
+    pub fn selected_lanes(&self) -> Vec<DiscoveredStream> {
+        self.state
+            .lock()
+            .map(|state| state.rx_lanes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Ordered transmit lanes. Each lane has its own group and SSRC and the
+    /// same initial sequence number and timestamp. A group can move when a
+    /// peer claims it, so re-read this after discovery changes.
+    pub fn tx_streams(&self) -> Vec<StreamConfig> {
+        self.state
+            .lock()
+            .map(|state| state.tx_streams.clone())
+            .unwrap_or_else(|_| tx_lanes(&self.config))
     }
 
     pub fn observe_packet(&self, frame: &[u8]) -> Result<Option<DiscoveredStream>, ControlError> {
+        Ok(self.observe(frame, false)?.map(|(_, stream)| stream))
+    }
+
+    /// Like [`Control::observe_packet`] but matches any selected lane and
+    /// returns its 0-based index. Use one of the two per frame, not both:
+    /// they share the per-lane RTP health counters.
+    pub fn observe_lane(
+        &self,
+        frame: &[u8],
+    ) -> Result<Option<(usize, DiscoveredStream)>, ControlError> {
+        self.observe(frame, true)
+    }
+
+    fn observe(
+        &self,
+        frame: &[u8],
+        any_lane: bool,
+    ) -> Result<Option<(usize, DiscoveredStream)>, ControlError> {
         let udp = packet::parse_udp_frame(frame)?;
         if udp.dst_port == 319 || udp.dst_port == 320 || udp.src_port == 319 || udp.src_port == 320
         {
@@ -478,46 +687,59 @@ impl Control {
         }
         let rtp = rtp::parse(udp.payload)?;
         let mut state = self.state.lock().map_err(|_| ControlError::Unsupported)?;
-        let selected = state.selected_stream();
-        if let Some(selected) = &selected {
-            if selected.stream.dst_addr != udp.dst_ip
-                || selected.stream.dst_port != udp.dst_port
-                || selected.stream.payload_type != rtp.header.payload_type
-                || (selected.ssrc != 0 && selected.ssrc != rtp.header.ssrc)
+        if !state.rx_lanes.is_empty() {
+            let searched = if any_lane { state.rx_lanes.len() } else { 1 };
+            let index = state.rx_lanes[..searched]
+                .iter()
+                .position(|lane| {
+                    lane.stream.dst_addr == udp.dst_ip && lane.stream.dst_port == udp.dst_port
+                })
+                .ok_or(ControlError::StreamMismatch)?;
+            let lane = &state.rx_lanes[index];
+            if (state.tx_streams.len() > 1 && udp.src_ip != lane.source_ip)
+                || lane.stream.payload_type != rtp.header.payload_type
+                || (lane.ssrc != 0 && lane.ssrc != rtp.header.ssrc)
             {
                 return Err(ControlError::StreamMismatch);
             }
-            state.rtp_health.observe(
+            let samples_per_packet = lane.stream.samples_per_packet();
+            state.lane_health[index].observe(
                 rtp.header.sequence_number,
                 rtp.header.timestamp,
-                selected.stream.samples_per_packet(),
+                samples_per_packet,
             );
-            return Ok(Some(selected.clone()));
+            return Ok(Some((index, state.rx_lanes[index].clone())));
         }
 
-        // An announced flow at another rate is a mismatch, not a fallback.
-        if state
-            .discovered_by_flow
-            .contains_key(&(udp.dst_ip, udp.dst_port))
+        // Bare RTP carries no group identity or channel range.
+        if state.tx_streams.len() > 1
+            || state
+                .discovered_by_flow
+                .contains_key(&(udp.dst_ip, udp.dst_port))
         {
             return Err(ControlError::StreamMismatch);
         }
-        if state.observed_fallback.is_none() {
-            if let Some(stream) = observed_stream_from_rtp(&udp, &rtp, state.tx_stream.sample_rate)
-            {
-                state.observed_fallback = Some(stream);
-                state.resolve_tx_conflict();
-            }
+        if state.observed_fallback.is_some() {
+            // A fallback that the lane width rejected.
+            return Err(ControlError::StreamMismatch);
         }
-        let fallback = state.observed_fallback.clone();
-        if let Some(stream) = &fallback {
-            state.rtp_health.observe(
-                rtp.header.sequence_number,
-                rtp.header.timestamp,
-                stream.stream.samples_per_packet(),
-            );
-        }
-        Ok(fallback)
+        let template = state.rx_template();
+        let Some(stream) = observed_stream_from_rtp(&udp, &rtp, template.sample_rate) else {
+            return Ok(None);
+        };
+        state.observed_fallback = Some(stream);
+        state.resolve_tx_conflict();
+        state.refresh_rx();
+        let Some(lane) = state.rx_lanes.first() else {
+            return Err(ControlError::StreamMismatch);
+        };
+        let samples_per_packet = lane.stream.samples_per_packet();
+        state.lane_health[0].observe(
+            rtp.header.sequence_number,
+            rtp.header.timestamp,
+            samples_per_packet,
+        );
+        Ok(Some((0, state.rx_lanes[0].clone())))
     }
 
     pub fn register_discovered(
@@ -576,35 +798,50 @@ impl Control {
             let _ = socket.set_multicast_ttl_v4(32);
             let _ = socket.set_multicast_loop_v4(false);
             let sender = SapSender::to_default_group(socket, local_ip);
-            // Ask IGMP-snooping switches to forward the selected RTP group
+            // Ask IGMP-snooping switches to forward every selected RTP group
             // on this NIC. Audio still comes from the packet capture.
             let membership = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
-            let mut joined = None;
+            let mut joined: Vec<Ipv4Addr> = Vec::with_capacity(MAX_LANES);
             let mut last_announce = Instant::now() - ANNOUNCE_INTERVAL;
             while !stop.load(Ordering::Relaxed) {
+                let (groups, retired) = match state.lock() {
+                    Ok(mut state) => (state.rx_groups(), std::mem::take(&mut state.retired_sdps)),
+                    Err(_) => break,
+                };
                 if let Some(socket) = &membership {
-                    let group = state
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.selected_stream())
-                        .map(|s| s.stream.dst_addr);
-                    if joined != group {
-                        if let Some(previous) = joined.take() {
-                            let _ = socket.leave_multicast_v4(&previous, &local_ip);
+                    joined.retain(|group| {
+                        groups.contains(group)
+                            || socket.leave_multicast_v4(group, &local_ip).is_err()
+                    });
+                    for group in groups {
+                        if !joined.contains(&group)
+                            && socket.join_multicast_v4(&group, &local_ip).is_ok()
+                        {
+                            joined.push(group);
                         }
-                        joined = group.filter(|ip| socket.join_multicast_v4(ip, &local_ip).is_ok());
                     }
+                }
+                if !retired.is_empty() {
+                    for sdp in &retired {
+                        let _ = sender.delete(sdp);
+                    }
+                    // Announce the moved groups now, not in 30 s.
+                    last_announce = Instant::now() - ANNOUNCE_INTERVAL;
                 }
                 if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
                     if let Ok(state) = state.lock() {
-                        let _ = sender.announce(&state.local_sdp);
+                        for sdp in &state.local_sdps {
+                            let _ = sender.announce(sdp);
+                        }
                     }
                     last_announce = Instant::now();
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             if let Ok(state) = state.lock() {
-                let _ = sender.delete(&state.local_sdp);
+                for sdp in &state.local_sdps {
+                    let _ = sender.delete(sdp);
+                }
             }
         });
         self.threads.push(handle);
@@ -614,12 +851,19 @@ impl Control {
         let state = Arc::clone(&self.state);
         let stop = Arc::clone(&self.stop);
         let config = self.config;
+        let names = tx_session_names(&tx_lanes(&config));
         let handle = thread::spawn(move || {
             let Ok(responder) = Responder::new() else {
                 return;
             };
-            let service = Service::ravenna_session(crate::DEFAULT_SESSION_NAME, config.rtsp_port);
-            let fullname = responder.register(&service).ok();
+            let fullnames: Vec<String> = names
+                .iter()
+                .filter_map(|name| {
+                    responder
+                        .register(&Service::ravenna_session(name.as_str(), config.rtsp_port))
+                        .ok()
+                })
+                .collect();
             if let Ok(mut state) = state.lock() {
                 state.mdns_running = true;
             }
@@ -656,8 +900,8 @@ impl Control {
                 }
             }
 
-            if let Some(fullname) = fullname {
-                let _ = responder.unregister(&fullname);
+            for fullname in &fullnames {
+                let _ = responder.unregister(fullname);
             }
             if let Ok(mut state) = state.lock() {
                 state.mdns_running = false;
@@ -675,6 +919,7 @@ impl Control {
         }
         let sessions: Arc<dyn Sessions> = Arc::new(LocalSessions {
             state: Arc::clone(&self.state),
+            names: tx_session_names(&tx_lanes(&self.config)),
         });
         let state = Arc::clone(&self.state);
         let stop = Arc::clone(&self.stop);
@@ -696,18 +941,16 @@ impl Drop for Control {
 
 struct LocalSessions {
     state: Arc<Mutex<State>>,
+    names: Vec<String>,
 }
 
 impl Sessions for LocalSessions {
     fn describe(&self, target: &SessionTarget) -> Option<String> {
-        let state = self.state.lock().ok()?;
-        match target {
-            SessionTarget::ById(0) => Some(state.local_sdp.clone()),
-            SessionTarget::ByName(name) if name == crate::DEFAULT_SESSION_NAME => {
-                Some(state.local_sdp.clone())
-            }
-            _ => None,
-        }
+        let lane = match target {
+            SessionTarget::ById(id) => usize::try_from(*id).ok()?,
+            SessionTarget::ByName(name) => self.names.iter().position(|lane| lane == name)?,
+        };
+        self.state.lock().ok()?.local_sdps.get(lane).cloned()
     }
 }
 
@@ -889,12 +1132,67 @@ fn send_sap_delete(local_ip: Ipv4Addr, sdp: &str) -> std::io::Result<()> {
     SapSender::to_default_group(socket, local_ip).delete(sdp)
 }
 
-fn local_audio_stream(config: &ControlConfig) -> AudioStream {
-    local_audio_stream_from_tx(config.tx_stream)
+/// Splits the device into 2 or 4 equal lanes when `config.tx_stream` is one
+/// lane wide; any other shape stays one flow at the configured width.
+fn lane_count(total: u8, width: u8) -> usize {
+    match (width > 0 && total.is_multiple_of(width)).then(|| total / width) {
+        Some(lanes @ (2 | 4)) => lanes as usize,
+        _ => 1,
+    }
 }
 
-fn local_audio_stream_from_tx(tx: StreamConfig) -> AudioStream {
-    let mut stream = AudioStream::new(crate::DEFAULT_SESSION_NAME, tx.src_ip, tx.dst_ip);
+/// Lanes share format, sequence number and timestamp; SSRCs differ. Groups
+/// start equal and [`State::resolve_tx_conflict`] spreads them out.
+fn tx_lanes(config: &ControlConfig) -> Vec<StreamConfig> {
+    let base = config.tx_stream;
+    (0..lane_count(config.channel_count, base.channel_count))
+        .map(|lane| StreamConfig {
+            ssrc: base.ssrc.wrapping_add(lane as u32),
+            ..base
+        })
+        .collect()
+}
+
+/// A single flow keeps the historical name; lanes carry their 1-based
+/// channel range, which receivers use to order them.
+fn tx_session_names(lanes: &[StreamConfig]) -> Vec<String> {
+    if lanes.len() == 1 {
+        return vec![crate::DEFAULT_SESSION_NAME.to_string()];
+    }
+    lanes
+        .iter()
+        .enumerate()
+        .map(|(lane, tx)| {
+            let width = u32::from(tx.channel_count);
+            let first = lane as u32 * width + 1;
+            format!(
+                "{} {}-{}",
+                crate::DEFAULT_SESSION_NAME,
+                first,
+                first + width - 1
+            )
+        })
+        .collect()
+}
+
+fn local_sdps(lanes: &[StreamConfig]) -> Vec<String> {
+    let single = lanes.len() == 1;
+    lanes
+        .iter()
+        .zip(tx_session_names(lanes))
+        .map(|(tx, name)| {
+            let mut stream = local_audio_stream_from_tx(*tx, name);
+            // A unique o= line gives each lane its own SAP message hash.
+            if !single {
+                stream.session_id = u64::from(tx.ssrc);
+            }
+            stream.to_sdp()
+        })
+        .collect()
+}
+
+fn local_audio_stream_from_tx(tx: StreamConfig, name: String) -> AudioStream {
+    let mut stream = AudioStream::new(name, tx.src_ip, tx.dst_ip);
     stream.dst_port = tx.dst_port;
     stream.ttl = tx.ttl;
     stream.payload_type = tx.payload_type;
@@ -903,6 +1201,24 @@ fn local_audio_stream_from_tx(tx: StreamConfig) -> AudioStream {
     stream.channels = tx.channel_count;
     stream.ptime_ms = tx.samples_per_packet as f32 * 1000.0 / tx.sample_rate.hz() as f32;
     stream
+}
+
+/// Splits `"Name 65-128"` into `("Name", Some((65, 128)))`; other names have no range.
+fn split_channel_range(name: &str) -> (&str, Option<(u32, u32)>) {
+    let parsed = name.rsplit_once(' ').and_then(|(set, range)| {
+        let (first, last) = range.split_once('-')?;
+        let first: u32 = first.parse().ok()?;
+        let last: u32 = last.parse().ok()?;
+        (first >= 1 && first <= last).then_some((set, (first, last)))
+    });
+    match parsed {
+        Some((set, first)) => (set, Some(first)),
+        None => (name, None),
+    }
+}
+
+fn flow_key(stream: &DiscoveredStream) -> (Ipv4Addr, u16) {
+    (stream.stream.dst_addr, stream.stream.dst_port)
 }
 
 fn observed_stream_from_rtp(
@@ -1184,7 +1500,7 @@ mod tests {
         let info = decode_packet(&tx, &packet[..len], &mut output).unwrap();
         assert_eq!((info.sample_rate, info.frame_count), (96_000, 96));
 
-        let sdp = Control::new(config).state.lock().unwrap().local_sdp.clone();
+        let sdp = Control::new(config).state.lock().unwrap().local_sdps[0].clone();
         assert!(sdp.contains("L24/96000/2\r\n"), "{sdp}");
         assert!(sdp.contains("a=ptime:1\r\n"), "{sdp}");
     }
@@ -1257,5 +1573,237 @@ mod tests {
             control.snapshot().tx_stream.dst_ip,
             Ipv4Addr::new(239, 69, 0, 3)
         );
+    }
+
+    fn split_config(ip: Ipv4Addr, total: u8, width: u8) -> ControlConfig {
+        let mut config = ControlConfig::new(ip, [0x02, 0x4f, 0x53, 0x43, 0, ip.octets()[3]], total);
+        config.tx_stream = StreamConfig::default_tx(config.interface_mac, ip, width);
+        config.tx_stream.sequence_number = 77;
+        config.tx_stream.timestamp = 123_456;
+        config.tx_stream.fit_to_mtu(1500).unwrap();
+        config
+    }
+
+    fn lane_stream(name: &str, source: Ipv4Addr, group: [u8; 4], channels: u8) -> AudioStream {
+        let mut stream = AudioStream::new(name, source, Ipv4Addr::from(group));
+        stream.channels = channels;
+        stream.ptime_ms = 0.125;
+        stream
+    }
+
+    #[test]
+    fn lane_count_splits_only_into_two_or_four_equal_flows() {
+        for (total, width, lanes) in [
+            (128, 32, 4),
+            (128, 64, 2),
+            (64, 16, 4),
+            (64, 64, 1),
+            (64, 24, 1),
+            (64, 8, 1),
+            (2, 2, 1),
+            (2, 0, 1),
+        ] {
+            assert_eq!(lane_count(total, width), lanes, "{total}/{width}");
+        }
+        // A single flow keeps its historical SAP/RTSP identity.
+        let control = Control::new(config());
+        assert_eq!(control.tx_streams().len(), 1);
+        let sdp = control.state.lock().unwrap().local_sdps[0].clone();
+        assert!(sdp.contains("s=OpenSoundcard AES67 TX\r\n"), "{sdp}");
+        assert!(sdp.starts_with("v=0\r\no=- 0 0 IN IP4"), "{sdp}");
+    }
+
+    #[test]
+    fn tx_lanes_are_ordered_unique_and_synchronised() {
+        let control = Control::new(split_config(Ipv4Addr::new(192, 168, 1, 10), 64, 16));
+        let lanes = control.tx_streams();
+        let groups: Vec<_> = lanes.iter().map(|tx| tx.dst_ip.octets()[3]).collect();
+        assert_eq!(groups, [2, 3, 4, 5]);
+        for (index, tx) in lanes.iter().enumerate() {
+            assert_eq!(tx.channel_count, 16);
+            assert_eq!(tx.samples_per_packet, 6);
+            assert_eq!((tx.sequence_number, tx.timestamp), (77, 123_456));
+            assert_eq!(tx.ssrc, lanes[0].ssrc.wrapping_add(index as u32));
+        }
+        let sdps = control.state.lock().unwrap().local_sdps.clone();
+        assert!(sdps[0].contains("s=OpenSoundcard AES67 TX 1-16\r\n"));
+        assert!(sdps[3].contains("s=OpenSoundcard AES67 TX 49-64\r\n"));
+        assert!(sdps[3].contains("a=ptime:0.125\r\n"));
+        let mut hashes: Vec<_> = sdps
+            .iter()
+            .map(|sdp| crate::sap::origin_hash(sdp))
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 4);
+        let session = LocalSessions {
+            state: Arc::clone(&control.state),
+            names: tx_session_names(&lanes),
+        };
+        let by_name = SessionTarget::ByName("OpenSoundcard AES67 TX 17-32".into());
+        assert_eq!(session.describe(&by_name), Some(sdps[1].clone()));
+        assert_eq!(
+            session.describe(&SessionTarget::ById(3)),
+            Some(sdps[3].clone())
+        );
+        assert_eq!(session.describe(&SessionTarget::ById(4)), None);
+    }
+
+    #[test]
+    fn tx_conflict_moves_only_the_colliding_lane_and_retires_its_sdp() {
+        let control = Control::new(split_config(Ipv4Addr::new(192, 168, 1, 10), 64, 16));
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        control.register_discovered(
+            AudioStream::new("Peer", peer, Ipv4Addr::new(239, 69, 0, 3)),
+            peer,
+            DiscoverySource::Sap,
+        );
+        let groups: Vec<_> = control
+            .tx_streams()
+            .iter()
+            .map(|tx| tx.dst_ip.octets()[3])
+            .collect();
+        assert_eq!(groups, [2, 6, 4, 5]);
+        let state = control.state.lock().unwrap();
+        assert_eq!(state.retired_sdps.len(), 4);
+        assert!(state.local_sdps[1].contains("c=IN IP4 239.69.0.6/32"));
+    }
+
+    #[test]
+    fn rx_prefers_a_complete_set_from_one_source_in_channel_order() {
+        let control = Control::new(split_config(Ipv4Addr::new(192, 168, 1, 10), 64, 16));
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let low = Ipv4Addr::new(192, 168, 1, 5);
+        for (name, last) in [
+            ("Peer 33-48", 13),
+            ("Peer 1-16", 11),
+            ("Peer 49-64", 14),
+            ("Peer 17-32", 12),
+        ] {
+            control.register_discovered(
+                lane_stream(name, peer, [239, 69, 1, last], 16),
+                peer,
+                DiscoverySource::Sap,
+            );
+        }
+        // Partial set from a lower address and a wrong-width flow from the peer.
+        for (name, last) in [("Low 1-16", 21), ("Low 17-32", 22)] {
+            control.register_discovered(
+                lane_stream(name, low, [239, 69, 1, last], 16),
+                low,
+                DiscoverySource::Sap,
+            );
+        }
+        control.register_discovered(
+            lane_stream("Peer 1-8", peer, [239, 69, 1, 30], 8),
+            peer,
+            DiscoverySource::Sap,
+        );
+
+        let names: Vec<_> = control
+            .selected_lanes()
+            .into_iter()
+            .map(|lane| lane.session_name)
+            .collect();
+        assert_eq!(
+            names,
+            ["Peer 1-16", "Peer 17-32", "Peer 33-48", "Peer 49-64"]
+        );
+        assert_eq!(control.snapshot().selected_lane_count, 4);
+        assert_eq!(control.selected_stream().unwrap().session_name, "Peer 1-16");
+    }
+
+    #[test]
+    fn rx_falls_back_to_one_narrow_flow_without_a_matching_set() {
+        let control = Control::new(split_config(Ipv4Addr::new(192, 168, 1, 10), 64, 32));
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let mut wide = AudioStream::new("Wide", peer, Ipv4Addr::new(239, 69, 1, 1));
+        wide.channels = 64;
+        control.register_discovered(wide, peer, DiscoverySource::Sap);
+        assert!(control.selected_lanes().is_empty());
+        let mut narrow = AudioStream::new("Narrow", peer, Ipv4Addr::new(239, 69, 1, 2));
+        narrow.channels = 8;
+        control.register_discovered(narrow, peer, DiscoverySource::Sap);
+        let lanes = control.selected_lanes();
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].session_name, "Narrow");
+    }
+
+    #[test]
+    fn two_opensoundcards_exchange_lanes() {
+        let a_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let b_ip = Ipv4Addr::new(192, 168, 1, 10);
+        let a = Control::new(split_config(a_ip, 64, 32));
+        let b = Control::new(split_config(b_ip, 64, 32));
+        let a_sdps = a.state.lock().unwrap().local_sdps.clone();
+        let b_sdps = b.state.lock().unwrap().local_sdps.clone();
+        for sdp in b_sdps {
+            a.register_discovered(
+                AudioStream::from_sdp(&sdp).unwrap(),
+                b_ip,
+                DiscoverySource::Sap,
+            );
+        }
+        assert_eq!(a.state.lock().unwrap().local_sdps, a_sdps);
+        for (index, sdp) in a_sdps.iter().rev().enumerate() {
+            b.register_discovered(
+                AudioStream::from_sdp(sdp).unwrap(),
+                a_ip,
+                DiscoverySource::Sap,
+            );
+            if index == 0 {
+                assert!(b.selected_lanes().is_empty(), "waiting for channels 1-32");
+            }
+        }
+        let a_tx = a.tx_streams();
+        let lanes = b.selected_lanes();
+        assert_eq!(lanes.len(), 2);
+        for (lane, tx) in lanes.iter().zip(&a_tx) {
+            assert_eq!(lane.stream.dst_addr, tx.dst_ip);
+            assert_eq!(
+                lane.stream_config([0; 6]).samples_per_packet,
+                tx.samples_per_packet
+            );
+        }
+        // B moved its own lanes off the groups A announced.
+        assert!(b
+            .tx_streams()
+            .iter()
+            .all(|tx| a_tx.iter().all(|peer| peer.dst_ip != tx.dst_ip)));
+
+        let mut packet = [0; 1500];
+        let mut frame = |tx: &StreamConfig| {
+            let frames = tx.samples_per_packet as usize;
+            let input = vec![0.0; frames * tx.channel_count as usize];
+            let (len, _) = encode_packet(tx, &input, frames, &mut packet).unwrap();
+            packet[..len].to_vec()
+        };
+        let lane1 = frame(&a_tx[1]);
+        assert_eq!(b.observe_lane(&frame(&a_tx[0])).unwrap().unwrap().0, 0);
+        assert_eq!(b.observe_lane(&lane1).unwrap().unwrap().0, 1);
+        // The single-flow API stays on lane 0.
+        assert!(matches!(
+            b.observe_packet(&lane1),
+            Err(ControlError::StreamMismatch)
+        ));
+
+        let mut skipped = a_tx[1];
+        skipped.sequence_number = a_tx[1].sequence_number.wrapping_add(2);
+        skipped.timestamp = a_tx[1].timestamp.wrapping_add(2 * 6);
+        b.observe_lane(&frame(&skipped)).unwrap();
+        assert_eq!(b.snapshot().rtp_loss_count, 1);
+
+        let mut own = b.tx_streams()[0];
+        own.dst_ip = a_tx[0].dst_ip;
+        assert!(matches!(
+            b.observe_lane(&frame(&own)),
+            Err(ControlError::StreamMismatch)
+        ));
+        let mut stranger = a_tx[0];
+        stranger.dst_ip = Ipv4Addr::new(239, 69, 9, 9);
+        assert!(matches!(
+            b.observe_lane(&frame(&stranger)),
+            Err(ControlError::StreamMismatch)
+        ));
     }
 }

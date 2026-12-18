@@ -6,9 +6,7 @@ use std::sync::Mutex;
 
 use opensoundcard_aes67::{
     self as aes67,
-    control::{
-        self as aes67_control, Control, ControlConfig, DiscoveredStream, PacketInfo, StreamConfig,
-    },
+    control::{self as aes67_control, ControlConfig, DiscoveredStream, PacketInfo, StreamConfig},
     packet, pcm,
     pcm::Encoding,
     rtp,
@@ -18,6 +16,7 @@ use opensoundcard_allen_heath::{
     FLAG_TRAILER_2_BYTES, FLAG_VLAN_TAGGED,
 };
 
+use crate::aes67_audio::{OscAes67PlayoutStats, Session};
 use crate::ring::SpscPcmRing;
 use crate::status::{OscProtocolProfile, OscStatusSnapshot, OscStreamState};
 
@@ -176,7 +175,8 @@ pub struct OscAes67ControlSnapshot {
     pub rtp_jitter_samples: f64,
     pub tx_multicast_ip: u32,
     pub tx_port: u16,
-    pub reserved: [u8; 6],
+    pub selected_stream_count: u8,
+    pub reserved: [u8; 5],
 }
 
 /// Fixed-size discovered stream record for C ABI callers.
@@ -404,12 +404,12 @@ fn packet_info_to_ffi(info: PacketInfo) -> OscAes67PacketInfo {
     }
 }
 
-fn control_from_raw<'a>(control: *mut c_void) -> Option<&'a Mutex<Control>> {
+fn control_from_raw<'a>(control: *mut c_void) -> Option<&'a Mutex<Session>> {
     if control.is_null() {
         return None;
     }
 
-    Some(unsafe { &*(control.cast::<Mutex<Control>>()) })
+    Some(unsafe { &*(control.cast::<Mutex<Session>>()) })
 }
 
 fn control_config_from_ffi(config: &OscAes67ControlConfig) -> Option<ControlConfig> {
@@ -456,7 +456,8 @@ fn snapshot_to_ffi(snapshot: aes67_control::ControlSnapshot) -> OscAes67ControlS
         rtp_jitter_samples: snapshot.rtp_jitter_samples,
         tx_multicast_ip: u32::from(snapshot.tx_stream.dst_ip),
         tx_port: snapshot.tx_stream.dst_port,
-        reserved: [0; 6],
+        selected_stream_count: snapshot.selected_lane_count as u8,
+        reserved: [0; 5],
     }
 }
 
@@ -735,8 +736,9 @@ pub extern "C" fn osc_protocol_sample_rate(profile: u32) -> u32 {
 pub extern "C" fn osc_protocol_default_channel_count(profile: u32) -> u32 {
     match profile_to_protocol(profile) {
         Some(protocol) => allen_heath::default_channel_count(protocol) as u32,
-        None if profile == OscProtocolProfile::Aes67 as u32 => aes67::MAX_CHANNELS as u32,
-        None if profile == OscProtocolProfile::Tunnel as u32 => {
+        None if profile == OscProtocolProfile::Aes67 as u32
+            || profile == OscProtocolProfile::Tunnel as u32 =>
+        {
             crate::ring::OSC_CHANNEL_COUNT as u32
         }
         None => 0,
@@ -873,7 +875,10 @@ pub unsafe extern "C" fn osc_aes67_control_create(
     let Some(config) = control_config_from_ffi(config) else {
         return std::ptr::null_mut();
     };
-    Box::into_raw(Box::new(Mutex::new(Control::new(config)))).cast::<c_void>()
+    let Some(session) = Session::new(config) else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(Mutex::new(session))).cast::<c_void>()
 }
 
 /// Destroy an AES67 control-plane handle.
@@ -888,7 +893,7 @@ pub unsafe extern "C" fn osc_aes67_control_destroy(control: *mut c_void) {
         return;
     }
     unsafe {
-        drop(Box::from_raw(control.cast::<Mutex<Control>>()));
+        drop(Box::from_raw(control.cast::<Mutex<Session>>()));
     }
 }
 
@@ -902,10 +907,10 @@ pub unsafe extern "C" fn osc_aes67_control_start(control: *mut c_void) -> bool {
     let Some(control) = control_from_raw(control) else {
         return false;
     };
-    let Ok(mut control) = control.lock() else {
+    let Ok(mut session) = control.lock() else {
         return false;
     };
-    control.start();
+    session.control.start();
     true
 }
 
@@ -919,8 +924,8 @@ pub unsafe extern "C" fn osc_aes67_control_stop(control: *mut c_void) {
     let Some(control) = control_from_raw(control) else {
         return;
     };
-    if let Ok(mut control) = control.lock() {
-        control.stop();
+    if let Ok(mut session) = control.lock() {
+        session.control.stop();
     }
 }
 
@@ -944,14 +949,14 @@ pub unsafe extern "C" fn osc_aes67_control_snapshot(
         }
         return false;
     };
-    let Ok(control) = control.lock() else {
+    let Ok(session) = control.lock() else {
         unsafe {
             *out_snapshot = snapshot_to_ffi(Default::default());
         }
         return false;
     };
     unsafe {
-        *out_snapshot = snapshot_to_ffi(control.snapshot());
+        *out_snapshot = snapshot_to_ffi(session.control.snapshot());
     }
     true
 }
@@ -971,10 +976,10 @@ pub unsafe extern "C" fn osc_aes67_control_copy_discovered_streams(
     let Some(control) = control_from_raw(control) else {
         return 0;
     };
-    let Ok(control) = control.lock() else {
+    let Ok(session) = control.lock() else {
         return 0;
     };
-    let streams = control.discovered_streams();
+    let streams = session.control.discovered_streams();
     if !out_streams.is_null() && capacity > 0 {
         let out_streams = unsafe { slice::from_raw_parts_mut(out_streams, capacity) };
         for (slot, stream) in out_streams.iter_mut().zip(streams.iter().cloned()) {
@@ -1001,10 +1006,10 @@ pub unsafe extern "C" fn osc_aes67_control_selected_stream(
     let Some(control) = control_from_raw(control) else {
         return false;
     };
-    let Ok(control) = control.lock() else {
+    let Ok(session) = control.lock() else {
         return false;
     };
-    let Some(stream) = control.selected_stream() else {
+    let Some(stream) = session.control.selected_stream() else {
         return false;
     };
     unsafe {
@@ -1031,11 +1036,88 @@ pub unsafe extern "C" fn osc_aes67_control_observe_rtp(
     let Some(control) = control_from_raw(control) else {
         return false;
     };
-    let Ok(control) = control.lock() else {
+    let Ok(session) = control.lock() else {
         return false;
     };
     let frame = unsafe { slice::from_raw_parts(frame, frame_len) };
-    control.observe_packet(frame).is_ok()
+    session.control.observe_packet(frame).is_ok()
+}
+
+/// Encode one interleaved device block into contiguous same-size Ethernet frames.
+/// Returns bytes per frame, or zero on failure. The stream count is the device
+/// channel count divided by the configured TX stream width.
+///
+/// # Safety
+/// The control handle must be live. Input and output are disjoint buffers of
+/// input_samples floats and capacity bytes respectively.
+#[no_mangle]
+pub unsafe extern "C" fn osc_aes67_encode_block(
+    control: *mut c_void,
+    input: *const f32,
+    input_samples: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if input.is_null() || out.is_null() {
+        return 0;
+    }
+    let Some(mut session) = control_from_raw(control).and_then(|c| c.lock().ok()) else {
+        return 0;
+    };
+    let input = unsafe { slice::from_raw_parts(input, input_samples) };
+    let out = unsafe { slice::from_raw_parts_mut(out, capacity) };
+    session.encode(input, out).unwrap_or(0)
+}
+
+/// Queue one captured frame for timestamp-aligned AES67 playout.
+///
+/// # Safety
+/// The control handle must be live and frame must contain length readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn osc_aes67_ingest(
+    control: *mut c_void,
+    frame: *const u8,
+    length: usize,
+    now_ns: u64,
+) -> OscProtocolResult {
+    if frame.is_null() {
+        return OscProtocolResult::InvalidArgument;
+    }
+    let Some(mut session) = control_from_raw(control).and_then(|c| c.lock().ok()) else {
+        return OscProtocolResult::InvalidArgument;
+    };
+    let bytes = unsafe { slice::from_raw_parts(frame, length) };
+    session
+        .ingest(bytes, now_ns)
+        .map_or_else(aes67_result, |()| OscProtocolResult::Ok)
+}
+
+/// Read one due block. Returns the frame count or zero if none is ready.
+/// Use the same monotonic clock as osc_aes67_ingest.
+///
+/// # Safety
+/// The control handle must be live. Output must hold capacity floats and stats
+/// must point to a separate writable statistics record.
+#[no_mangle]
+pub unsafe extern "C" fn osc_aes67_playout(
+    control: *mut c_void,
+    now_ns: u64,
+    output: *mut f32,
+    capacity: usize,
+    stats: *mut OscAes67PlayoutStats,
+) -> usize {
+    if output.is_null() || stats.is_null() {
+        return 0;
+    }
+    let Some(mut session) = control_from_raw(control).and_then(|c| c.lock().ok()) else {
+        return 0;
+    };
+    let output = unsafe { slice::from_raw_parts_mut(output, capacity) };
+    let (count, snapshot) = session.read(now_ns, output);
+    unsafe {
+        *stats = snapshot;
+    }
+    count
 }
 
 /// Create an opaque OpenSoundcard engine for use through the C ABI.
@@ -1412,6 +1494,7 @@ mod tests {
         assert_eq!(offset_of!(OscAes67StreamConfig, src_mac), 49);
         assert_eq!(offset_of!(OscAes67StreamConfig, reserved), 55);
 
+        assert_eq!(size_of::<OscAes67PlayoutStats>(), 40);
         assert_eq!(size_of::<OscAes67PacketInfo>(), 64);
         assert_eq!(align_of::<OscAes67PacketInfo>(), 8);
         assert_eq!(offset_of!(OscAes67PacketInfo, sample_rate), 0);
@@ -1468,7 +1551,11 @@ mod tests {
         assert_eq!(offset_of!(OscAes67ControlSnapshot, rtp_jitter_samples), 88);
         assert_eq!(offset_of!(OscAes67ControlSnapshot, tx_multicast_ip), 96);
         assert_eq!(offset_of!(OscAes67ControlSnapshot, tx_port), 100);
-        assert_eq!(offset_of!(OscAes67ControlSnapshot, reserved), 102);
+        assert_eq!(
+            offset_of!(OscAes67ControlSnapshot, selected_stream_count),
+            102
+        );
+        assert_eq!(offset_of!(OscAes67ControlSnapshot, reserved), 103);
 
         assert_eq!(size_of::<OscAes67DiscoveredStream>(), 128);
         assert_eq!(align_of::<OscAes67DiscoveredStream>(), 8);

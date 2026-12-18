@@ -12,6 +12,8 @@
 
 #define OSC_CHANNEL_COUNT 64
 
+#define OSC_AES67_MAX_PACKET_FRAMES 96
+
 #define OSC_AES67_STREAM_FLAG_VLAN_TAGGED (1 << 0)
 
 /**
@@ -205,7 +207,8 @@ typedef struct OscAes67ControlSnapshot {
   double rtp_jitter_samples;
   uint32_t tx_multicast_ip;
   uint16_t tx_port;
-  uint8_t reserved[6];
+  uint8_t selected_stream_count;
+  uint8_t reserved[5];
 } OscAes67ControlSnapshot;
 
 /**
@@ -227,6 +230,14 @@ typedef struct OscAes67DiscoveredStream {
   uint32_t ssrc;
   uint64_t last_seen_ms;
 } OscAes67DiscoveredStream;
+
+typedef struct OscAes67PlayoutStats {
+  uint64_t late_packets;
+  uint64_t duplicate_packets;
+  uint64_t reordered_packets;
+  uint64_t concealed_frames;
+  uint64_t decoded_frames;
+} OscAes67PlayoutStats;
 
 /**
  * Point-in-time stream status for FFI consumers.
@@ -457,6 +468,46 @@ bool osc_aes67_control_selected_stream(void *control, struct OscAes67DiscoveredS
  * `frame_len` readable bytes.
  */
 bool osc_aes67_control_observe_rtp(void *control, const uint8_t *frame, uintptr_t frame_len);
+
+/**
+ * Encode one interleaved device block into contiguous same-size Ethernet frames.
+ * Returns bytes per frame, or zero on failure. The stream count is the device
+ * channel count divided by the configured TX stream width.
+ *
+ * # Safety
+ * The control handle must be live. Input and output are disjoint buffers of
+ * input_samples floats and capacity bytes respectively.
+ */
+uintptr_t osc_aes67_encode_block(void *control,
+                                 const float *input,
+                                 uintptr_t input_samples,
+                                 uint8_t *out,
+                                 uintptr_t capacity);
+
+/**
+ * Queue one captured frame for timestamp-aligned AES67 playout.
+ *
+ * # Safety
+ * The control handle must be live and frame must contain length readable bytes.
+ */
+enum OscProtocolResult osc_aes67_ingest(void *control,
+                                        const uint8_t *frame,
+                                        uintptr_t length,
+                                        uint64_t now_ns);
+
+/**
+ * Read one due block. Returns the frame count or zero if none is ready.
+ * Use the same monotonic clock as osc_aes67_ingest.
+ *
+ * # Safety
+ * The control handle must be live. Output must hold capacity floats and stats
+ * must point to a separate writable statistics record.
+ */
+uintptr_t osc_aes67_playout(void *control,
+                            uint64_t now_ns,
+                            float *output,
+                            uintptr_t capacity,
+                            struct OscAes67PlayoutStats *stats);
 
 /**
  * Create an opaque OpenSoundcard engine for use through the C ABI.

@@ -12,9 +12,12 @@ open target/macos/DerivedData/Build/Products/Release/OpenSoundcardManager.app
 1. Select the protocol, channel count, target buffer and network interface.
    For gigaACE use a dedicated Ethernet adapter. AES67 and Tunnel need IPv4.
    For AES67, choose **48 kHz** or **96 kHz** to match the peer. Both
-   directions use that rate. At 96 kHz the manager limits the channel
-   picker to 32 on a 1,500-byte interface. It remembers your previous
-   channel count when you switch back.
+   directions use that rate. To use **128 inputs and 128 outputs**, select
+   **128** under Channels in AES67 or Tunnel. On a 1,500-byte interface,
+   AES67 uses [two streams at 48 kHz or four at 96 kHz](../../README.md#aes67)
+   each way. Match the peer to **Streams each way**. Tunnel uses 96 kHz.
+   The default remains 64 channels. gigaACE can receive 128 inputs.
+   ACE Classic stays fixed at 64 inputs and outputs.
    The packet capture profiles require read/write access to the Mac's BPF
    devices. Tunnel opens UDP sockets directly.
 2. Close audio applications before installing. The installer replaces the
@@ -40,7 +43,7 @@ open target/macos/DerivedData/Build/Products/Release/OpenSoundcardManager.app
 
 ## Installation and troubleshooting
 
-Install the 0.2.0 driver and manager together. Older GigaACE-only builds
+Install the 0.2.1 driver and manager together. Older GigaACE-only builds
 use a different bridge. The installer records the manager user's UID in
 the driver bundle and signs the modified bundle ad hoc. For a different
 account use `--bridge-user NAME`. Copying the unconfigured build by hand

@@ -2,7 +2,7 @@
 
 **Work in progress.** The macOS profile receives audio at 96 kHz from a 1 Gbit/s
 gigaACE link, including SLink ports operating in this mode. It exposes the first
-selected slots, up to 64 channels. OpenSoundcard does not transmit gigaACE audio,
+selected slots, up to 128 channels. OpenSoundcard does not transmit gigaACE audio,
 follow the console clock, or handle redundant links. The stagebox identity probes
 are separate experiments.
 

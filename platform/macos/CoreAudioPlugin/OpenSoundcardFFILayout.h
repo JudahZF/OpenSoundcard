@@ -19,6 +19,8 @@ _Static_assert(sizeof(struct OscAes67StreamConfig) == 56,
                "OscAes67StreamConfig ABI drift");
 _Static_assert(sizeof(struct OscAes67PacketInfo) == 64,
                "OscAes67PacketInfo ABI drift");
+_Static_assert(sizeof(struct OscAes67PlayoutStats) == 40,
+               "OscAes67PlayoutStats ABI drift");
 _Static_assert(sizeof(struct OscAes67ControlConfig) == 84,
                "OscAes67ControlConfig ABI drift");
 _Static_assert(sizeof(struct OscAes67ControlSnapshot) == 112,

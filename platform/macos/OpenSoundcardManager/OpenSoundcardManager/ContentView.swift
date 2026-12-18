@@ -184,8 +184,8 @@ private struct SettingsSection: View {
       }
       if statusModel.selectedProtocolProfile != .aes67 {
         StatusRow(label: "Sample Rate", value: statusModel.selectedSampleRateText)
-      } else if let maximum = statusModel.channelCountSettings.last, maximum.value < 64 {
-        StatusRow(label: "Interface MTU limit", value: "\(maximum.value) channels")
+      } else {
+        StatusRow(label: "Streams each way", value: statusModel.aes67LayoutText)
       }
       StatusRow(label: "Encoding", value: statusModel.encodingText)
       StatusRow(label: "Target Input Channels", value: statusModel.selectedInputChannelsText)

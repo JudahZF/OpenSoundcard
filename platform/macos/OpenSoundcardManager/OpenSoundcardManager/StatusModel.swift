@@ -206,15 +206,28 @@ final class StatusModel: ObservableObject {
   }
 
   var channelCountSettings: [ChannelCountSetting] {
+    if selectedProtocolProfile == .aceClassic { return [ChannelCountSetting(value: 64)] }
     guard selectedProtocolProfile == .aes67 else { return ChannelCountSetting.all }
-    let mtu = selectedCaptureInterface?.mtu ?? 1500
     return ChannelCountSetting.all.filter {
-      osc_aes67_l24_samples_per_packet(selectedAes67Rate.streamFlags, $0.value, mtu) > 0
+      Aes67Layout(
+        rate: selectedAes67Rate, channels: $0.value, mtu: selectedCaptureInterface?.mtu ?? 1500)
+        != nil
     }
   }
 
+  var aes67LayoutText: String {
+    guard
+      let layout = Aes67Layout(
+        rate: selectedAes67Rate, channels: selectedChannelCount,
+        mtu: selectedCaptureInterface?.mtu ?? 1500)
+    else { return "MTU too small" }
+    return
+      "\(layout.streams) × \(layout.width) ch · \(layout.frames * 1000 == layout.rate.rawValue ? "1 ms" : "125 µs")"
+  }
+
   var selectedChannelCount: UInt32 {
-    min(preferredChannelCount, channelCountSettings.last?.value ?? preferredChannelCount)
+    if selectedProtocolProfile == .aceClassic { return selectedProtocolProfile.inputChannelCount }
+    return min(preferredChannelCount, channelCountSettings.last?.value ?? preferredChannelCount)
   }
 
   var bufferFrameSettings: [BufferFrameSetting] {
@@ -503,10 +516,7 @@ final class StatusModel: ObservableObject {
 
     selectedProtocolProfile = profile
     syncStageboxStatus()
-    if profile == .aceClassic {
-      preferredChannelCount = profile.inputChannelCount
-      stageboxController.stop()
-    } else if profile == .aes67 || profile == .tunnel {
+    if profile != .gigaAce {
       stageboxController.stop()
     }
     persistSettings()
@@ -519,14 +529,10 @@ final class StatusModel: ObservableObject {
   }
 
   func selectChannelCount(_ channelCount: UInt32) {
-    guard selectedProtocolProfile != .aceClassic else {
-      preferredChannelCount = selectedProtocolProfile.inputChannelCount
-      persistSettings()
-      return
-    }
-
-    let setting = ChannelCountSetting(value: channelCount)
-    preferredChannelCount = setting.value
+    guard !isChannelCountSelectionDisabled,
+      channelCountSettings.contains(where: { $0.value == channelCount })
+    else { return }
+    preferredChannelCount = channelCount
     persistSettings()
   }
 
@@ -795,7 +801,7 @@ final class StatusModel: ObservableObject {
 
   private var appVersion: String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-      ?? "0.2.0"
+      ?? "0.2.1"
   }
 
   private var selectedCaptureInterface: CaptureInterface? {
@@ -890,6 +896,7 @@ final class StatusModel: ObservableObject {
         "Profile status: \(profileStatusText)",
         "Sample rate: \(sampleRateText)",
         "Target sample rate: \(selectedSampleRateText)",
+        "AES67 stream layout: \(selectedProtocolProfile == .aes67 ? aes67LayoutText : "Inactive")",
         "Pending channels: \(selectedChannelCountText)",
         "Active channels: \(channelsText)",
         "Input channels: \(inputChannelsText)",
@@ -1036,7 +1043,7 @@ struct ManagerSettings: Equatable {
 }
 
 struct ChannelCountSetting: Identifiable, Hashable {
-  static let all = [2, 8, 16, 32, 64].map(ChannelCountSetting.init(value:))
+  static let all = allValues.map(ChannelCountSetting.init(value:))
 
   let value: UInt32
 
@@ -1052,7 +1059,7 @@ struct ChannelCountSetting: Identifiable, Hashable {
     self.value = Self.allValues.contains(value) ? value : 64
   }
 
-  private static let allValues: Set<UInt32> = [2, 8, 16, 32, 64]
+  private static let allValues: [UInt32] = [2, 8, 16, 32, 64, 128]
 }
 
 struct BufferFrameSetting: Identifiable, Hashable {

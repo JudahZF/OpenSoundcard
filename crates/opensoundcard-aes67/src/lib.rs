@@ -21,4 +21,4 @@ pub const DEFAULT_RTP_PORT: u16 = 5004;
 pub const DEFAULT_PAYLOAD_TYPE: u8 = 97;
 pub const DEFAULT_SAMPLES_PER_PACKET: u16 = 48;
 pub const DEFAULT_SESSION_NAME: &str = "OpenSoundcard AES67 TX";
-pub const MAX_CHANNELS: u8 = 64;
+pub const MAX_CHANNELS: u8 = 128;

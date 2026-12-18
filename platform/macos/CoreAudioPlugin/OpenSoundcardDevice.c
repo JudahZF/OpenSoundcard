@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -22,6 +23,12 @@
 _Static_assert(Tunnel == OPENSOUNDCARD_PROTOCOL_TUNNEL,
                "OscProtocolProfile Tunnel must match the driver profile ID");
 
+/* The macOS 15 SDK lacks the names for these CoreAudio selectors. */
+enum {
+  OpenSoundcardWantsControlsRestored = 'resc',
+  OpenSoundcardWantsStreamFormatsRestored = 'resf',
+};
+
 #define OPENSOUNDCARD_BRIDGE_READ_FRAMES ((UInt32)256)
 #define OPENSOUNDCARD_BRIDGE_READ_SAMPLES                                      \
   ((size_t)OPENSOUNDCARD_MAX_CHANNEL_COUNT *                                   \
@@ -30,7 +37,7 @@ _Static_assert(Tunnel == OPENSOUNDCARD_PROTOCOL_TUNNEL,
   (OPENSOUNDCARD_BRIDGE_READ_SAMPLES * sizeof(Float32))
 #define OPENSOUNDCARD_BRIDGE_DRAIN_READ_LIMIT 8
 #define OPENSOUNDCARD_RING_PERIOD_COUNT ((UInt32)4)
-#define OPENSOUNDCARD_STATUS_INTERVAL_TICKS 100
+#define OPENSOUNDCARD_STATUS_INTERVAL_SECONDS 0.1
 #define OPENSOUNDCARD_CONFIG_TEXT_BYTES 512
 
 typedef struct OpenSoundcardDeviceState {
@@ -44,6 +51,9 @@ typedef struct OpenSoundcardDeviceState {
   int output_pcm_bridge_fd;
   size_t pcm_bridge_pending_bytes;
   Float32 pcm_bridge_samples[OPENSOUNDCARD_BRIDGE_READ_SAMPLES];
+  size_t output_offset;
+  size_t output_pending_bytes;
+  Float32 output_samples[OPENSOUNDCARD_BRIDGE_READ_SAMPLES];
   UInt32 protocol_profile;
   Float64 sample_rate;
   UInt32 channel_count;
@@ -203,7 +213,8 @@ static UInt32 OpenSoundcardActiveBufferFrames(void) {
 }
 
 static bool OpenSoundcardChannelCountAllowed(UInt32 value) {
-  return value == 2 || value == 8 || value == 16 || value == 32 || value == 64;
+  return value == 2 || value == 8 || value == 16 || value == 32 ||
+         value == 64 || value == OPENSOUNDCARD_MAX_CHANNEL_COUNT;
 }
 
 static bool OpenSoundcardBufferFramesAllowed(UInt32 value) {
@@ -727,6 +738,7 @@ static void OpenSoundcardCloseOutputPcmBridge(void) {
     close(g_device.output_pcm_bridge_fd);
     g_device.output_pcm_bridge_fd = -1;
   }
+  g_device.output_pending_bytes = 0;
 }
 
 static bool OpenSoundcardEnsureBridgeFifo(const char *name) {
@@ -783,44 +795,34 @@ static void OpenSoundcardEnsureOutputPcmBridgeOpen(void) {
     return;
   }
 
-#ifdef F_NOSIGPIPE
-  (void)fcntl(fd, F_SETNOSIGPIPE, 1);
-#endif
+  if (fcntl(fd, F_SETNOSIGPIPE, 1) != 0) {
+    close(fd);
+    return;
+  }
   g_device.output_pcm_bridge_fd = fd;
 }
 
-static void OpenSoundcardWriteOutputPcmBridge(const Float32 *samples,
-                                              size_t byte_count) {
-  if (samples == NULL || byte_count == 0 ||
-      !OpenSoundcardProtocolHasOutput(g_device.protocol_profile)) {
-    return;
-  }
-
-  OpenSoundcardEnsureOutputPcmBridgeOpen();
-  if (g_device.output_pcm_bridge_fd < 0) {
-    return;
-  }
-
-  const uint8_t *cursor = (const uint8_t *)samples;
-  size_t remaining = byte_count;
-
-  while (remaining > 0) {
-    const ssize_t written =
-        write(g_device.output_pcm_bridge_fd, cursor, remaining);
+/* At 128 channels a single 256-frame mix is 128 KiB. Keep unwritten bytes
+ * across wakeups, including partial frames, until the FIFO has room again. */
+static void OpenSoundcardFlushOutputPcmBridge(void) {
+  const uint8_t *bytes = (const uint8_t *)g_device.output_samples;
+  while (g_device.output_pending_bytes > 0) {
+    const ssize_t written = write(g_device.output_pcm_bridge_fd,
+                                  bytes + g_device.output_offset,
+                                  g_device.output_pending_bytes);
     if (written > 0) {
-      cursor += written;
-      remaining -= (size_t)written;
+      g_device.output_offset += (size_t)written;
+      g_device.output_pending_bytes -= (size_t)written;
       continue;
     }
-
     if (written < 0 && errno == EINTR) {
       continue;
     }
-
-    if (written < 0 && (errno == EPIPE || errno == ENXIO || errno == EBADF)) {
-      OpenSoundcardCloseOutputPcmBridge();
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return;
     }
-    break;
+    OpenSoundcardCloseOutputPcmBridge();
+    return;
   }
 }
 
@@ -879,7 +881,12 @@ static void OpenSoundcardDrainPcmBridge(void) {
       continue;
     }
 
-    if (bytes_read == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+    if (bytes_read == 0) {
+      /* A new writer starts on a frame boundary. */
+      g_device.pcm_bridge_pending_bytes = 0;
+      break;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
       break;
     }
 
@@ -979,6 +986,12 @@ static void OpenSoundcardDrainOutputEngine(void) {
   if (g_device.output_engine == NULL) {
     return;
   }
+  if (g_device.output_pending_bytes > 0) {
+    OpenSoundcardFlushOutputPcmBridge();
+    if (g_device.output_pending_bytes > 0) {
+      return;
+    }
+  }
   OscStatusSnapshot snapshot;
   osc_engine_get_status(g_device.output_engine, &snapshot);
   const UInt64 queued = snapshot.write_index - snapshot.read_index;
@@ -990,19 +1003,28 @@ static void OpenSoundcardDrainOutputEngine(void) {
           ? (UInt32)queued
           : OPENSOUNDCARD_BRIDGE_READ_FRAMES;
   const UInt32 frames_read = osc_engine_read_interleaved(
-      g_device.output_engine, g_device.pcm_bridge_samples, frame_count);
-  OpenSoundcardWriteOutputPcmBridge(
-      g_device.pcm_bridge_samples,
+      g_device.output_engine, g_device.output_samples, frame_count);
+  OpenSoundcardEnsureOutputPcmBridgeOpen();
+  if (g_device.output_pcm_bridge_fd < 0) {
+    return;
+  }
+  g_device.output_offset = 0;
+  g_device.output_pending_bytes =
       (size_t)frames_read * OpenSoundcardActiveOutputChannelCount() *
-          sizeof(Float32));
+      sizeof(Float32);
+  OpenSoundcardFlushOutputPcmBridge();
 }
 
 static void *OpenSoundcardBridgeThread(void *context) {
   (void)context;
-  UInt32 ticks = 0;
+  const UInt64 interval =
+      OpenSoundcardHostTicksForSeconds(OPENSOUNDCARD_STATUS_INTERVAL_SECONDS);
+  UInt64 next_status = 0;
   while (!atomic_load_explicit(&g_device.bridge_stop,
                                memory_order_relaxed)) {
-    if (ticks % OPENSOUNDCARD_STATUS_INTERVAL_TICKS == 0) {
+    const UInt64 now = mach_absolute_time();
+    if (now >= next_status) {
+      next_status = now + interval;
       (void)OpenSoundcardRefreshBridgeDirectory();
       const OpenSoundcardRuntimeConfig config =
           OpenSoundcardLoadRuntimeConfig(false);
@@ -1011,15 +1033,25 @@ static void *OpenSoundcardBridgeThread(void *context) {
       OpenSoundcardPublishStatus();
     }
 
-    if (atomic_load_explicit(&g_device.demo_tone_enabled,
-                             memory_order_relaxed)) {
+    const bool demo = atomic_load_explicit(&g_device.demo_tone_enabled,
+                                           memory_order_relaxed);
+    if (demo) {
+      g_device.pcm_bridge_pending_bytes = 0;
       OpenSoundcardPumpDemoTone();
     } else {
       OpenSoundcardDrainPcmBridge();
     }
     OpenSoundcardDrainOutputEngine();
-    ticks += 1;
-    usleep(1000);
+
+    /* An 8 KiB FIFO holds only 167 us of 128-channel PCM at 96 kHz.
+     * Wake on pipe readiness. The 1 ms timeout also checks for new mixes. */
+    struct pollfd pipes[] = {
+        {.fd = demo ? -1 : g_device.pcm_bridge_fd, .events = POLLIN},
+        {.fd = g_device.output_pending_bytes ? g_device.output_pcm_bridge_fd
+                                             : -1,
+         .events = POLLOUT},
+    };
+    (void)poll(pipes, 2, 1);
   }
   OpenSoundcardPublishStatus();
   return NULL;
@@ -1161,8 +1193,8 @@ OpenSoundcardDeviceHasProperty(AudioObjectID object_id,
     case kAudioDevicePropertyNominalSampleRate:
     case kAudioDevicePropertyAvailableNominalSampleRates:
     case kAudioDevicePropertyIsHidden:
-    case kAudioDevicePropertyWantsControlsRestored:
-    case kAudioDevicePropertyWantsStreamFormatsRestored:
+    case OpenSoundcardWantsControlsRestored:
+    case OpenSoundcardWantsStreamFormatsRestored:
     case kAudioDevicePropertyZeroTimeStampPeriod:
     case kAudioDevicePropertyClockAlgorithm:
     case kAudioDevicePropertyClockIsStable:
@@ -1393,8 +1425,8 @@ OSStatus OpenSoundcardDeviceGetPropertyData(
     case kAudioDevicePropertyClockDomain:
     case kAudioDevicePropertySafetyOffset:
     case kAudioDevicePropertyIsHidden:
-    case kAudioDevicePropertyWantsControlsRestored:
-    case kAudioDevicePropertyWantsStreamFormatsRestored:
+    case OpenSoundcardWantsControlsRestored:
+    case OpenSoundcardWantsStreamFormatsRestored:
       return OpenSoundcardCopyUInt32(data_size, out_data_size, out_data, 0);
     case kAudioDevicePropertyLatency:
       return OpenSoundcardCopyUInt32(data_size, out_data_size, out_data,

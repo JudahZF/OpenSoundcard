@@ -6,9 +6,9 @@ manager runs the network protocols. The HAL plug-in supplies interleaved
 
 | Profile | Sample rate | CoreAudio channels | State |
 | --- | --- | --- | --- |
-| gigaACE / GX SLink | 96 kHz | 2, 8, 16, 32 or 64 inputs | **Work in progress**, receive only |
-| AES67 | 48 or 96 kHz | 2, 8, 16, 32 or 64 each way, subject to MTU | Multicast RX and TX, host clock |
-| Tunnel v0 | 96 kHz | 2, 8, 16, 32 or 64 each way | RX and TX, requires adoption and routing |
+| gigaACE / GX SLink | 96 kHz | 2, 8, 16, 32, 64 or 128 inputs | **Work in progress**, receive only |
+| AES67 | 48 or 96 kHz | 2, 8, 16, 32, 64 or 128 each way | Multicast RX and TX, host clock |
+| Tunnel v0 | 96 kHz | 2, 8, 16, 32, 64 or 128 each way | RX and TX, requires adoption and routing |
 | ACE Classic | 48 kHz | 64 each way | Experimental, TX follows an observed frame |
 
 ## Get started
@@ -43,22 +43,33 @@ cargo run --locked -p opensoundcard-gigace --bin gigaace-analyze -- path/to/capt
 
 The manager uses [quanta-aes67](https://github.com/JudahZF/quanta-aes67)
 for RTP headers, L16/L24 receive and L24 transmit. The OpenSoundcard codec
-also supports L32. The manager advertises `OpenSoundcard AES67 TX` on
-`239.69.0.2:5004` with payload type 97.
+also supports L32. Select **48 kHz** (default) or **96 kHz**. The manager
+uses one, two or four equal streams per direction. It chooses the fewest
+streams that fit the interface MTU and tries 1 ms packets before 125 µs.
 
-Select **48 kHz** (default) or **96 kHz** to match the other endpoint.
-The manager tries 1 ms packets first, then 125 µs packets to fit the
-interface MTU. At 96 kHz these carry 96 or 12 frames per channel. A
-1,500-byte MTU supports up to 32 of the available channels at 96 kHz.
-For 64 channels at 96 kHz, the smallest L24 frame is 2,358 bytes including
-the Ethernet header. The entire path and receiver must support jumbo frames.
+With a 1,500-byte MTU the following layouts use 125 µs packets.
 
-RX selects announced streams at the chosen rate via SAP/SDP or mDNS with
-RTSP DESCRIBE. For unannounced multicast RTP it assumes the chosen rate
-and a 1 ms packet time. Advertise the stream for reliable channel mapping,
-especially at 125 µs. If a discovered stream uses the TX group, the
-manager moves TX to a free group in `239.69.0.x`.
-PTP status is observational. The CoreAudio clock runs independently.
+| Device channels each way | 48 kHz | 96 kHz |
+| --- | --- | --- |
+| 64 | 1 × 64 | 2 × 32 |
+| 128 | 2 × 64 | 4 × 32 |
+
+The first TX group defaults to `239.69.0.2:5004` with payload type 97.
+Additional streams use successive free groups with their own SSRCs. The
+manager moves conflicting groups and advertises each stream via SAP/SDP
+and mDNS with RTSP DESCRIBE.
+
+For 128 channels at 96 kHz, configure the peer for four streams per direction.
+Use the same source IP, rate, encoding, packet time and RTP timestamp for
+each set of simultaneous samples. Use a shared name with channel ranges,
+such as `OpenSoundcard AES67 TX 1-32`, then `33-64`, `65-96` and `97-128`.
+The receiver waits for all named ranges before mapping them. A missing RTP
+packet silences only that range after the 4 ms playout delay.
+
+Single-stream RX can infer a 1 ms stream at the configured rate from bare
+RTP. Split streams require announcements. Check **Streams each way** on
+both endpoints, especially if their MTUs differ. PTP status is observational.
+CoreAudio uses the Mac clock.
 
 The control-plane design was informed by the BSD-2-licensed `config_tool`
 crates in `malarisch/AES67` at `5bdc9df`.
@@ -80,5 +91,5 @@ ports used by Tunnel's sound-card tests. macOS restricts binding 319 and
 
 Tunnel handles network timing. CoreAudio uses the Mac clock. The bridge
 uses bounded queues and has no drift correction. Long sessions may drop
-frames or insert silence. The automated test routes stereo audio through
+frames or insert silence. Automated tests route stereo and 128-channel audio between
 two simulated Tunnel devices. Live hardware timing remains unverified.

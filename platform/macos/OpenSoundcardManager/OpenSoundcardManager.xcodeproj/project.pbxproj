@@ -285,7 +285,7 @@
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/../include";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				OTHER_LDFLAGS = "$(SRCROOT)/../../../target/release/libopensoundcard_core.a";
 				PRODUCT_BUNDLE_IDENTIFIER = org.opensoundcard.manager;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -311,7 +311,7 @@
 				HEADER_SEARCH_PATHS = "$(SRCROOT)/../include";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.2.0;
+				MARKETING_VERSION = 0.2.1;
 				OTHER_LDFLAGS = "$(SRCROOT)/../../../target/release/libopensoundcard_core.a";
 				PRODUCT_BUNDLE_IDENTIFIER = org.opensoundcard.manager;
 				PRODUCT_NAME = "$(TARGET_NAME)";

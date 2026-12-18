@@ -14,10 +14,9 @@ use tunnel_host::net::Interfaces;
 use tunnel_types::{EndpointDecl, EndpointId, EndpointKind, Interface, SampleRate};
 use uuid::Uuid;
 
-use crate::ring::OSC_CHANNEL_COUNT;
-
 struct NetworkAudio {
     channels: usize,
+    scratch: Box<[f32]>,
     capture: Producer<f32>,
     playback: Consumer<f32>,
 }
@@ -33,6 +32,7 @@ fn audio_pair(channels: usize) -> (NetworkAudio, ManagerAudio) {
     (
         NetworkAudio {
             channels,
+            scratch: vec![0.0; MAX_FRAMES * channels].into_boxed_slice(),
             capture: capture_tx,
             playback: playback_rx,
         },
@@ -45,15 +45,16 @@ fn audio_pair(channels: usize) -> (NetworkAudio, ManagerAudio) {
 
 impl AudioApp for NetworkAudio {
     fn process(&mut self, block: &mut Block<'_>) {
-        let mut scratch = [0.0; MAX_FRAMES * OSC_CHANNEL_COUNT];
-        let pcm = &mut scratch[..block.frames() * self.channels];
+        let pcm = &mut self.scratch[..block.frames() * self.channels];
         let mut planar = [0.0; MAX_FRAMES];
         for channel in 0..self.channels {
             if let Some(sink) = block.sink(1, channel as u16) {
                 to_f32(sink, &mut planar);
-                for (frame, sample) in pcm.chunks_exact_mut(self.channels).zip(planar) {
-                    frame[channel] = sample;
-                }
+            } else {
+                planar.fill(0.0);
+            }
+            for (frame, sample) in pcm.chunks_exact_mut(self.channels).zip(planar) {
+                frame[channel] = sample;
             }
         }
         // Never wait for a slow or absent HAL client. A full queue drops
@@ -112,7 +113,7 @@ fn start(
     channels: u16,
     dir: &Path,
 ) -> Result<OscTunnel, Box<dyn std::error::Error>> {
-    if !matches!(channels, 2 | 8 | 16 | 32 | 64)
+    if !matches!(channels, 2 | 8 | 16 | 32 | 64 | 128)
         || prefix > 32
         || address.is_unspecified()
         || address.is_multicast()
@@ -274,10 +275,16 @@ mod tests {
     use tunnel_types::{ClockState, RouteOp, RouteOpKind, RouteRange};
 
     #[test]
-    fn stereo_playback_reaches_a_second_card_over_tunnel() {
+    fn stereo_and_128_channel_cards_exchange_every_channel() {
+        for channels in [2, 128] {
+            exchange_audio(channels);
+        }
+    }
+
+    fn exchange_audio(channels: u16) {
         let mut sim = SimSystem::new(4);
         let mut card = |n: u8| {
-            let (network, manager) = audio_pair(2);
+            let (network, manager) = audio_pair(usize::from(channels));
             let mut spec = SimDeviceSpec::host(&format!("card-{n}"), [10, 0, 0, n]);
             spec.config.capabilities.sample_rates = vec![SampleRate::Hz96000];
             spec.config.endpoints = [EndpointKind::Source, EndpointKind::Sink]
@@ -286,7 +293,7 @@ mod tests {
                 .map(|(index, kind)| EndpointDecl {
                     id: EndpointId([n * 2 + index as u8; 16]),
                     kind,
-                    channel_count: 2,
+                    channel_count: channels,
                     label: format!("port-{index}"),
                     channel_labels: None,
                 })
@@ -294,34 +301,50 @@ mod tests {
             spec.app = Box::new(network);
             (sim.add_device(spec).unwrap(), manager)
         };
-        let (a, mut sender) = card(1);
-        let (b, mut receiver) = card(2);
+        let (a, mut first) = card(1);
+        let (b, mut second) = card(2);
         sim.create_system(a, SampleRate::Hz96000).unwrap();
         sim.adopt(a, b).unwrap();
         assert!(sim.run_until(Duration::from_secs(10), |sim| {
             sim.status(b).registered && sim.status(b).clock == Some(ClockState::Locked)
         }));
-        sim.run_for(Duration::from_secs(1));
         let client = sim.device_client(a).unwrap();
-        let route = client.route(vec![RouteOp {
+        let connect = |source, sink| RouteOp {
             kind: RouteOpKind::Add,
             range: RouteRange {
-                source: EndpointId([2; 16]),
+                source: EndpointId([source; 16]),
                 source_first: 0,
-                sink: EndpointId([5; 16]),
+                sink: EndpointId([sink; 16]),
                 sink_first: 0,
-                count: NonZeroU16::new(2).unwrap(),
+                count: NonZeroU16::new(channels).unwrap(),
             },
-        }]);
-        sim.wait(route, Duration::from_secs(5)).unwrap();
-        sim.run_for(Duration::from_millis(500));
-        let queued = receiver.capture.slots();
-        receiver.capture.read_chunk(queued).unwrap().commit_all();
-        let stereo = [0.25, -0.5].repeat(480);
-        sender.playback.push_entire_slice(&stereo).unwrap();
+        };
+        let route = client.route(vec![connect(2, 5), connect(4, 3)]);
+        let reply = sim.wait(route, Duration::from_secs(5)).unwrap();
+        let commit = reply.at.instant(SampleRate::Hz96000).unwrap().as_nanos();
+        assert!(sim.run_until(Duration::from_secs(1), |sim| {
+            sim.ptp_now_ns(a).is_some_and(|now| now >= commit as i128)
+        }));
+        for card in [&mut first, &mut second] {
+            let queued = card.capture.slots();
+            card.capture.read_chunk(queued).unwrap().commit_all();
+        }
+        // Distinct, exactly representable samples expose channel swaps, missing
+        // flows, frame slips and local loopback in either direction.
+        let width = usize::from(channels);
+        let forward: Vec<_> = (1..=width * 240).map(|i| i as f32 / 32768.0).collect();
+        let reverse: Vec<_> = forward.iter().map(|x| -x).collect();
+        first.playback.push_entire_slice(&forward).unwrap();
+        second.playback.push_entire_slice(&reverse).unwrap();
         sim.run_for(Duration::from_millis(9));
-        let mut captured = vec![0.0; receiver.capture.slots()];
-        receiver.capture.pop_entire_slice(&mut captured).unwrap();
-        assert!(captured.windows(stereo.len()).any(|block| block == stereo));
+        for (card, expected) in [(first, reverse), (second, forward)] {
+            let mut capture = card.capture;
+            let mut captured = vec![0.0; capture.slots()];
+            capture.pop_entire_slice(&mut captured).unwrap();
+            assert!(captured
+                .windows(expected.len())
+                .step_by(width)
+                .any(|block| block == expected));
+        }
     }
 }
