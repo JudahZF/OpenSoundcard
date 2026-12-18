@@ -88,6 +88,8 @@ pub fn serve(listener: TcpListener, sessions: Arc<dyn Sessions>) {
 pub fn serve_until(listener: TcpListener, sessions: Arc<dyn Sessions>, stop: Arc<AtomicBool>) {
     let _ = listener.set_nonblocking(true);
     let mut handlers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    // Set when this server ends, even if the caller's `stop` stays clear.
+    let closed = Arc::new(AtomicBool::new(false));
     while !stop.load(Ordering::Relaxed) {
         let mut active = Vec::with_capacity(handlers.len());
         for handler in handlers.drain(..) {
@@ -106,8 +108,10 @@ pub fn serve_until(listener: TcpListener, sessions: Arc<dyn Sessions>, stop: Arc
                 }
                 let sessions = Arc::clone(&sessions);
                 let stop = Arc::clone(&stop);
+                let closed = Arc::clone(&closed);
                 handlers.push(std::thread::spawn(move || {
-                    if let Err(error) = handle(stream, sessions, &stop) {
+                    let ended = || stop.load(Ordering::Relaxed) || closed.load(Ordering::Relaxed);
+                    if let Err(error) = handle(stream, sessions, ended) {
                         if !matches!(error, RtspError::Closed) {
                             eprintln!("opensoundcard aes67 rtsp: connection ended: {error}");
                         }
@@ -123,6 +127,7 @@ pub fn serve_until(listener: TcpListener, sessions: Arc<dyn Sessions>, stop: Arc
             }
         }
     }
+    closed.store(true, Ordering::Relaxed);
     for handler in handlers {
         let _ = handler.join();
     }
@@ -200,9 +205,16 @@ impl Subscription {
 
     fn read_response(&mut self) -> Result<Response<Vec<u8>>, RtspError> {
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        let cseq = self.cseq.to_string();
         loop {
             if let Message::Response(response) = self.read_message(Some(deadline))? {
-                return Ok(response);
+                // A late reply to an earlier request must not answer this one.
+                if response
+                    .header(&headers::CSEQ)
+                    .is_none_or(|value| value.as_str().trim() == cseq)
+                {
+                    return Ok(response);
+                }
             }
         }
     }
@@ -254,7 +266,7 @@ struct Watch {
 fn handle(
     mut stream: TcpStream,
     sessions: Arc<dyn Sessions>,
-    stop: &AtomicBool,
+    ended: impl Fn() -> bool,
 ) -> Result<(), RtspError> {
     // macOS hands out accepted sockets with the listener's non-blocking flag.
     stream.set_nonblocking(false)?;
@@ -266,7 +278,7 @@ fn handle(
     let mut server_cseq = 0_u32;
     let mut last_activity = Instant::now();
 
-    while !stop.load(Ordering::Relaxed) {
+    while !ended() {
         loop {
             match Message::<Vec<u8>>::parse(&buffer) {
                 Ok((message, consumed)) => {
@@ -290,8 +302,10 @@ fn handle(
                 last_activity = Instant::now();
             }
             Err(error) if would_block(&error) => {
-                // Watching clients wait silently for ANNOUNCE updates.
-                if watched.is_empty() && last_activity.elapsed() >= MAX_IDLE {
+                // Subscribers wait silently for ANNOUNCE updates. A watch on a
+                // missing session does not hold the connection open.
+                let subscribed = watched.values().any(|watch| watch.last.is_some());
+                if !subscribed && last_activity.elapsed() >= MAX_IDLE {
                     return Err(RtspError::Closed);
                 }
             }
@@ -540,6 +554,49 @@ mod tests {
         let mut byte = [0];
         assert!(matches!(client.read(&mut byte), Ok(0)));
         stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn idle_watch_on_a_missing_session_is_disconnected() {
+        let (port, stop, server) = spawn_stoppable_server(Arc::new(Fixed(sample_sdp("Line"))));
+        let mut subscription =
+            Subscription::connect(&format!("rtsp://127.0.0.1:{port}/by-id/9")).unwrap();
+        assert!(matches!(subscription.describe(), Err(RtspError::NotFound)));
+        std::thread::sleep(MAX_IDLE + Duration::from_millis(500));
+        assert!(matches!(subscription.next_update(), Err(RtspError::Closed)));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn describe_skips_a_reply_to_an_earlier_request() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let len = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..len]);
+            }
+            for (cseq, name) in [(7, "Stale"), (1, "Current")] {
+                let sdp = sample_sdp(name);
+                let reply = format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\n\
+                     Content-Length: {}\r\n\r\n{sdp}",
+                    sdp.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            // Hold the socket open until the client has read both replies.
+            let _ = stream.read(&mut chunk);
+        });
+        let stream = describe(&format!("rtsp://127.0.0.1:{port}/by-id/0")).unwrap();
+        assert_eq!(stream.session_name, "Current");
         server.join().unwrap();
     }
 

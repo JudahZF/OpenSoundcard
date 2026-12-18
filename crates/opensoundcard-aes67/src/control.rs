@@ -23,6 +23,7 @@ const DISCOVERY_STALE_AFTER: Duration = Duration::from_secs(90);
 const RTP_JITTER_ALPHA: f64 = 1.0 / 16.0;
 /// Most flows one device direction is split into (128 channels at 32 wide).
 pub const MAX_LANES: usize = 4;
+const MAX_PENDING_SAP_DELETES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DiscoverySource {
@@ -294,7 +295,13 @@ impl State {
         };
         self.announcements.retain(|(old, entry)| match &id {
             Announcement::Mdns(_) => old != &id,
-            Announcement::Sap { .. } => old != &id || flow_key(entry) != key,
+            Announcement::Sap { source, .. } => {
+                // The Delete for an older version of this session can be lost.
+                let superseded = matches!(old, Announcement::Sap { source: by, .. } if by == source)
+                    && entry.stream.session_id == stream.session_id
+                    && entry.stream.session_version < stream.session_version;
+                !superseded && (old != &id || flow_key(entry) != key)
+            }
             Announcement::Manual { .. } => {
                 flow_key(entry) != key || entry.discovery_sources != source.bits()
             }
@@ -724,7 +731,7 @@ impl Control {
 
     /// Playout asks once per block, so this must not clone the lanes.
     pub fn selected_lane_count(&self) -> usize {
-        self.state.lock().map_or(0, |state| state.rx_lanes.len())
+        self.rx_state().map_or(0, |state| state.rx_lanes.len())
     }
 
     /// Ordered transmit lanes. Each lane has its own group and SSRC and the
@@ -810,7 +817,11 @@ impl Control {
                 if lane.source_ip != udp.src_ip {
                     return Err(ControlError::StreamMismatch);
                 }
-                if let Some(fallback) = &mut state.observed_fallback {
+                // Only whole PCM frames keep the fallback alive.
+                let frame_len =
+                    pcm::encoded_len(lane.stream.encoding, usize::from(lane.stream.channels), 1)?;
+                let whole = !rtp.payload.is_empty() && rtp.payload.len().is_multiple_of(frame_len);
+                if let Some(fallback) = state.observed_fallback.as_mut().filter(|_| whole) {
                     fallback.last_seen = arrival;
                     state.rx_lanes[index].last_seen = arrival;
                 }
@@ -919,6 +930,7 @@ impl Control {
             let mut joined: Vec<Ipv4Addr> = Vec::with_capacity(MAX_LANES);
             let mut last_announce = Instant::now() - ANNOUNCE_INTERVAL;
             let mut announced = Vec::new();
+            let mut withdrawing: Vec<String> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 let periodic = last_announce.elapsed() >= ANNOUNCE_INTERVAL;
                 let (groups, (retired, pending)) = match state.lock() {
@@ -944,9 +956,11 @@ impl Control {
                         }
                     }
                 }
-                for sdp in retired {
-                    let _ = sender.delete(&sdp);
-                }
+                // Retry a failed Delete on the next pass. Keep the list bounded.
+                withdrawing.extend(retired);
+                withdrawing.retain(|sdp| sender.delete(sdp).is_err());
+                let excess = withdrawing.len().saturating_sub(MAX_PENDING_SAP_DELETES);
+                withdrawing.drain(..excess);
                 for sdp in pending {
                     if sender.announce(&sdp).is_ok() && !announced.contains(&sdp) {
                         announced.push(sdp);
@@ -957,8 +971,8 @@ impl Control {
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            for sdp in announced {
-                let _ = sender.delete(&sdp);
+            for sdp in withdrawing.iter().chain(&announced) {
+                let _ = sender.delete(sdp);
             }
         });
         self.threads.push(handle);
@@ -999,6 +1013,10 @@ impl Control {
             }
 
             if let Ok(rx) = browse {
+                // mDNS reports presence only. A peer can change its SDP, for
+                // example when it moves a group, without a new Found event.
+                let mut present: HashMap<String, String> = HashMap::new();
+                let mut refreshed = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     match rx.recv_timeout(LISTEN_TICK) {
                         Ok(BrowseEvent::Found(service)) => {
@@ -1012,21 +1030,29 @@ impl Control {
                                     service.port,
                                     rtsp_path_escape(&service.instance)
                                 );
-                                if let Ok(stream) = rtsp::describe(&url) {
-                                    if let Ok(mut state) = state.lock() {
-                                        let name = service.fullname.to_ascii_lowercase();
-                                        state.upsert(stream, Announcement::Mdns(name));
-                                    }
-                                }
+                                let name = service.fullname.to_ascii_lowercase();
+                                describe_mdns_service(&state, &name, &url);
+                                present.insert(name, url);
                             }
                         }
                         Ok(BrowseEvent::Removed { fullname }) => {
+                            let name = fullname.to_ascii_lowercase();
+                            present.remove(&name);
                             if let Ok(mut state) = state.lock() {
-                                state.remove(&Announcement::Mdns(fullname.to_ascii_lowercase()));
+                                state.remove(&Announcement::Mdns(name));
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if refreshed.elapsed() >= ANNOUNCE_INTERVAL {
+                        for (name, url) in &present {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            describe_mdns_service(&state, name, url);
+                        }
+                        refreshed = Instant::now();
                     }
                 }
             } else {
@@ -1246,6 +1272,16 @@ pub fn select_samples_per_packet(
         Ok(short)
     } else {
         Err(ControlError::MtuTooSmall { mtu, required })
+    }
+}
+
+/// Store the SDP that an mDNS service currently describes. A failed
+/// DESCRIBE keeps the previous record; `Removed` ends its lifetime.
+fn describe_mdns_service(state: &Mutex<State>, fullname: &str, url: &str) {
+    if let Ok(stream) = rtsp::describe(url) {
+        if let Ok(mut state) = state.lock() {
+            state.upsert(stream, Announcement::Mdns(fullname.to_owned()));
+        }
     }
 }
 
@@ -1702,6 +1738,61 @@ mod tests {
             DiscoverySource::MdnsRtsp
         );
         assert_eq!(control.selected_stream().unwrap().stream.session_id, 0);
+    }
+
+    #[test]
+    fn newer_sap_version_replaces_the_older_one() {
+        let control = Control::new(config());
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let mut stream = AudioStream::new("Peer", peer, Ipv4Addr::new(239, 69, 1, 1));
+        stream.session_id = 7;
+        let receive = |packet| handle_sap_packet(&control.state, packet, config().interface_ip);
+        receive(SapPacket::announce(peer, stream.to_sdp()));
+        // The peer moved its group. The Delete for version 0 was lost.
+        stream.session_version = 1;
+        stream.dst_addr = Ipv4Addr::new(239, 69, 1, 2);
+        receive(SapPacket::announce(peer, stream.to_sdp()));
+        assert_eq!(control.snapshot().discovered_count, 1);
+        assert_eq!(
+            control.selected_stream().unwrap().stream.dst_addr,
+            stream.dst_addr
+        );
+    }
+
+    #[test]
+    fn mdns_refresh_replaces_the_sdp_of_a_present_service() {
+        struct Moving(Mutex<AudioStream>);
+        impl rtsp::Sessions for Moving {
+            fn describe(&self, _: &SessionTarget) -> Option<String> {
+                Some(self.0.lock().unwrap().to_sdp())
+            }
+        }
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let sessions = Arc::new(Moving(Mutex::new(AudioStream::new(
+            "Peer",
+            peer,
+            Ipv4Addr::new(239, 69, 1, 1),
+        ))));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!(
+            "rtsp://127.0.0.1:{}/by-id/0",
+            listener.local_addr().unwrap().port()
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = thread::spawn({
+            let (sessions, stop) = (sessions.clone(), stop.clone());
+            move || rtsp::serve_until(listener, sessions, stop)
+        });
+        let control = Control::new(config());
+        for group in [1, 2] {
+            let dst = Ipv4Addr::new(239, 69, 1, group);
+            sessions.0.lock().unwrap().dst_addr = dst;
+            describe_mdns_service(&control.state, "peer._rtsp._tcp.local.", &url);
+            assert_eq!(control.snapshot().discovered_count, 1);
+            assert_eq!(control.state.lock().unwrap().rx_groups(), [dst]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 
     #[test]

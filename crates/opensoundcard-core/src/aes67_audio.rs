@@ -250,7 +250,9 @@ impl Playout {
         } else {
             out[..count].write_copy_of_slice(&self.pcm[self.head * count..][..count]);
         }
-        if mask != (1 << selected) - 1 {
+        // A block queued by a wider selection can carry extra lanes.
+        let expected = (1 << selected) - 1;
+        if mask & expected != expected {
             self.stats.concealed_frames += self.frames as u64;
         }
         self.received[self.head] = 0;
@@ -498,6 +500,14 @@ mod tests {
         assert_eq!(block, [0.5, 0.5, 0.0, 0.0].repeat(12));
         assert_eq!(playout.stats.concealed_frames, 0);
         pop(&mut playout, DELAY_NS + 125_000, 2);
+        assert_eq!(playout.stats.concealed_frames, 12);
+        // A complete two-lane block is not concealed after a narrower selection.
+        for lane in 0..2 {
+            playout
+                .push(lane, packet(1, 10 + lane as u32, 24, 12), &[0.5; 24], 0)
+                .unwrap();
+        }
+        pop(&mut playout, DELAY_NS + 250_000, 1);
         assert_eq!(playout.stats.concealed_frames, 12);
     }
 }

@@ -45,6 +45,7 @@ final class StatusModel: ObservableObject {
   private var probeRequestError: String?
   /// Capture run and response count when the current probe started.
   private var probeBaseline: (runID: UUID?, count: UInt64)?
+  private var probeSawResponse = false
   nonisolated(unsafe) private var pollTimer: Timer?
 
   private struct ProbeRequest {
@@ -767,6 +768,7 @@ final class StatusModel: ObservableObject {
       case .capturing where captureSnapshot.interfaceName == request.interfaceName:
         pendingProbe = nil
         probeBaseline = (captureSnapshot.runID, captureSnapshot.consoleResponseCount)
+        probeSawResponse = false
         stageboxController.start(
           interfaceName: request.interfaceName,
           variant: request.variant,
@@ -800,11 +802,11 @@ final class StatusModel: ObservableObject {
     next.activeVariant = pendingProbe?.variant ?? probe.variant ?? selectedStageboxVariant
 
     // Only replies seen by the same capture run since the probe started count.
-    var probeResponses: UInt64 = 0
+    // The result is kept when capture restarts later.
     if let probeBaseline, probeBaseline.runID == captureSnapshot.runID,
       captureSnapshot.consoleResponseCount > probeBaseline.count
     {
-      probeResponses = captureSnapshot.consoleResponseCount - probeBaseline.count
+      probeSawResponse = true
     }
 
     if pendingProbe != nil {
@@ -823,7 +825,7 @@ final class StatusModel: ObservableObject {
         next.state = .stopping
         next.probeEndsAt = probe.endsAt
       case .finished:
-        next.state = probeResponses > 0 ? .responding : .noResponse
+        next.state = probeSawResponse ? .responding : .noResponse
       case .error(let message):
         next.state = .error(message)
       }
