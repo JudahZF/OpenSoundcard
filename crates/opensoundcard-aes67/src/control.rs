@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ const RTP_JITTER_ALPHA: f64 = 1.0 / 16.0;
 /// Most flows one device direction is split into (128 channels at 32 wide).
 pub const MAX_LANES: usize = 4;
 const MAX_PENDING_SAP_DELETES: usize = 16;
+const MAX_MDNS_SERVICES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DiscoverySource {
@@ -295,10 +297,13 @@ impl State {
         };
         self.announcements.retain(|(old, entry)| match &id {
             Announcement::Mdns(_) => old != &id,
-            Announcement::Sap { source, .. } => {
+            Announcement::Sap { source, origin } => {
                 // The Delete for an older version of this session can be lost.
-                let superseded = matches!(old, Announcement::Sap { source: by, .. } if by == source)
-                    && entry.stream.session_id == stream.session_id
+                let superseded = matches!(
+                    old,
+                    Announcement::Sap { source: by, origin: previous }
+                        if by == source && session_identity(previous).eq(session_identity(origin))
+                ) && entry.session_name == stream.session_name
                     && entry.stream.session_version < stream.session_version;
                 !superseded && (old != &id || flow_key(entry) != key)
             }
@@ -355,11 +360,17 @@ impl State {
     /// Newest metadata wins, while each source keeps its own lifetime.
     fn rebuild_registry(&mut self) {
         self.discovered_by_flow.clear();
+        let sap = DiscoverySource::Sap.bits();
         for (_, stream) in self.announcements.iter().rev() {
             let current = self
                 .discovered_by_flow
                 .entry(flow_key(stream))
                 .or_insert_with(|| stream.clone());
+            // A SAP packet comes from the sender. An SDP origin can name
+            // another address, and it must not split a set by arrival order.
+            if stream.discovery_sources == sap && current.discovery_sources & sap == 0 {
+                current.source_ip = stream.source_ip;
+            }
             current.discovery_sources |= stream.discovery_sources;
         }
         self.refresh_rx();
@@ -1012,49 +1023,14 @@ impl Control {
                 state.mdns_running = true;
             }
 
-            if let Ok(rx) = browse {
-                // mDNS reports presence only. A peer can change its SDP, for
-                // example when it moves a group, without a new Found event.
-                let mut present: HashMap<String, String> = HashMap::new();
-                let mut refreshed = Instant::now();
-                while !stop.load(Ordering::Relaxed) {
-                    match rx.recv_timeout(LISTEN_TICK) {
-                        Ok(BrowseEvent::Found(service)) => {
-                            if service.hosts.contains(&config.interface_ip) {
-                                continue;
-                            }
-                            if let Some(host) = service.hosts.first() {
-                                let url = format!(
-                                    "rtsp://{}:{}/by-name/{}",
-                                    host,
-                                    service.port,
-                                    rtsp_path_escape(&service.instance)
-                                );
-                                let name = service.fullname.to_ascii_lowercase();
-                                describe_mdns_service(&state, &name, &url);
-                                present.insert(name, url);
-                            }
-                        }
-                        Ok(BrowseEvent::Removed { fullname }) => {
-                            let name = fullname.to_ascii_lowercase();
-                            present.remove(&name);
-                            if let Ok(mut state) = state.lock() {
-                                state.remove(&Announcement::Mdns(name));
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                    if refreshed.elapsed() >= ANNOUNCE_INTERVAL {
-                        for (name, url) in &present {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            describe_mdns_service(&state, name, url);
-                        }
-                        refreshed = Instant::now();
-                    }
-                }
+            if let Ok(events) = browse {
+                follow_mdns_services(
+                    &events,
+                    &state,
+                    &stop,
+                    config.interface_ip,
+                    ANNOUNCE_INTERVAL,
+                );
             } else {
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(LISTEN_TICK);
@@ -1275,14 +1251,86 @@ pub fn select_samples_per_packet(
     }
 }
 
+/// Follow browse results until `stop` is set or the browse ends.
+///
+/// mDNS reports presence only. A peer can change its SDP, for example when
+/// it moves a group, without a new Found event. So each present service is
+/// described again every `refresh`.
+fn follow_mdns_services(
+    events: &Receiver<BrowseEvent>,
+    state: &Mutex<State>,
+    stop: &AtomicBool,
+    local_ip: Ipv4Addr,
+    refresh: Duration,
+) {
+    let mut present: HashMap<String, (String, Instant)> = HashMap::new();
+    while !stop.load(Ordering::Relaxed) {
+        match events.recv_timeout(LISTEN_TICK.min(refresh)) {
+            Ok(BrowseEvent::Found(service)) => {
+                if service.hosts.contains(&local_ip) {
+                    continue;
+                }
+                if let Some(host) = service.hosts.first() {
+                    let url = format!(
+                        "rtsp://{}:{}/by-name/{}",
+                        host,
+                        service.port,
+                        rtsp_path_escape(&service.instance)
+                    );
+                    let name = service.fullname.to_ascii_lowercase();
+                    describe_mdns_service(state, &name, &url);
+                    if present.len() < MAX_MDNS_SERVICES || present.contains_key(&name) {
+                        present.insert(name, (url, Instant::now()));
+                    }
+                }
+            }
+            Ok(BrowseEvent::Removed { fullname }) => {
+                let name = fullname.to_ascii_lowercase();
+                present.remove(&name);
+                if let Ok(mut state) = state.lock() {
+                    state.remove(&Announcement::Mdns(name));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // One DESCRIBE per pass. An unreachable peer then delays browse
+        // events and `stop` by one request, not by a whole sweep.
+        if let Some((name, (url, described))) = present
+            .iter_mut()
+            .find(|(_, (_, described))| described.elapsed() >= refresh)
+        {
+            describe_mdns_service(state, name, url);
+            *described = Instant::now();
+        }
+    }
+}
+
 /// Store the SDP that an mDNS service currently describes. A failed
 /// DESCRIBE keeps the previous record; `Removed` ends its lifetime.
 fn describe_mdns_service(state: &Mutex<State>, fullname: &str, url: &str) {
-    if let Ok(stream) = rtsp::describe(url) {
-        if let Ok(mut state) = state.lock() {
-            state.upsert(stream, Announcement::Mdns(fullname.to_owned()));
+    let Ok(stream) = rtsp::describe(url) else {
+        return;
+    };
+    let id = Announcement::Mdns(fullname.to_owned());
+    if let Ok(mut state) = state.lock() {
+        // An unchanged SDP must not become the newest record of its flow.
+        let unchanged = state
+            .announcements
+            .iter()
+            .any(|(old, entry)| *old == id && entry.stream == stream);
+        if !unchanged {
+            state.upsert(stream, id);
         }
     }
+}
+
+/// An `o=` line without its version field: the RFC 4566 session identity.
+fn session_identity(origin: &str) -> impl Iterator<Item = &str> {
+    origin
+        .split_whitespace()
+        .enumerate()
+        .filter_map(|(field, value)| (field != 2).then_some(value))
 }
 
 fn handle_sap_packet(state: &Arc<Mutex<State>>, packet: SapPacket, local_ip: Ipv4Addr) {
@@ -1760,7 +1808,29 @@ mod tests {
     }
 
     #[test]
-    fn mdns_refresh_replaces_the_sdp_of_a_present_service() {
+    fn sap_version_bump_leaves_other_sessions_of_the_sender() {
+        let control = Control::new(config());
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let receive = |packet| handle_sap_packet(&control.state, packet, config().interface_ip);
+        // Some senders reuse one `o=` identity for every stream.
+        let mut first = AudioStream::new("First", peer, Ipv4Addr::new(239, 69, 1, 1));
+        let mut second = AudioStream::new("Second", peer, Ipv4Addr::new(239, 69, 1, 2));
+        receive(SapPacket::announce(peer, first.to_sdp()));
+        second.session_version = 1;
+        receive(SapPacket::announce(peer, second.to_sdp()));
+        assert_eq!(control.snapshot().discovered_count, 2);
+        // Another user name is another session.
+        first.session_version = 2;
+        first.dst_addr = Ipv4Addr::new(239, 69, 1, 3);
+        receive(SapPacket::announce(
+            peer,
+            first.to_sdp().replace("o=-", "o=alice"),
+        ));
+        assert_eq!(control.snapshot().discovered_count, 3);
+    }
+
+    #[test]
+    fn mdns_services_are_described_again_until_removed() {
         struct Moving(Mutex<AudioStream>);
         impl rtsp::Sessions for Moving {
             fn describe(&self, _: &SessionTarget) -> Option<String> {
@@ -1768,31 +1838,71 @@ mod tests {
             }
         }
         let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let groups = [1, 2].map(|last| Ipv4Addr::new(239, 69, 1, last));
         let sessions = Arc::new(Moving(Mutex::new(AudioStream::new(
-            "Peer",
-            peer,
-            Ipv4Addr::new(239, 69, 1, 1),
+            "Peer", peer, groups[0],
         ))));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let url = format!(
-            "rtsp://127.0.0.1:{}/by-id/0",
-            listener.local_addr().unwrap().port()
-        );
+        let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let server = thread::spawn({
             let (sessions, stop) = (sessions.clone(), stop.clone());
             move || rtsp::serve_until(listener, sessions, stop)
         });
         let control = Control::new(config());
-        for group in [1, 2] {
-            let dst = Ipv4Addr::new(239, 69, 1, group);
-            sessions.0.lock().unwrap().dst_addr = dst;
-            describe_mdns_service(&control.state, "peer._rtsp._tcp.local.", &url);
-            assert_eq!(control.snapshot().discovered_count, 1);
-            assert_eq!(control.state.lock().unwrap().rx_groups(), [dst]);
-        }
+        let (events, browse) = std::sync::mpsc::channel();
+        let follower = thread::spawn({
+            let (state, stop) = (Arc::clone(&control.state), stop.clone());
+            let refresh = Duration::from_millis(50);
+            move || follow_mdns_services(&browse, &state, &stop, config().interface_ip, refresh)
+        });
+        let selected = |expected: &[Ipv4Addr]| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while control.state.lock().unwrap().rx_groups() != expected {
+                assert!(Instant::now() < deadline, "no selection of {expected:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let fullname = "Peer._ravenna_session._sub._rtsp._tcp.local.";
+        events
+            .send(BrowseEvent::Found(crate::mdns::DiscoveredService {
+                instance: "Peer".into(),
+                fullname: fullname.into(),
+                hosts: vec![Ipv4Addr::LOCALHOST],
+                port,
+            }))
+            .unwrap();
+        selected(&groups[..1]);
+        // The peer moves its group. No new Found event arrives.
+        sessions.0.lock().unwrap().dst_addr = groups[1];
+        selected(&groups[1..]);
+        let removed = BrowseEvent::Removed {
+            fullname: fullname.into(),
+        };
+        events.send(removed).unwrap();
+        selected(&[]);
+        thread::sleep(Duration::from_millis(200));
+        selected(&[]);
         stop.store(true, Ordering::Relaxed);
+        follower.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn an_mdns_record_does_not_split_a_sap_announced_set() {
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let control = Control::new(split_config(config().interface_ip, 64, 32));
+        // The SDP origin does not name the address that sends SAP and RTP.
+        let first = lane_stream("Peer 1-32", Ipv4Addr::UNSPECIFIED, [239, 69, 1, 1], 32);
+        let second = lane_stream("Peer 33-64", Ipv4Addr::UNSPECIFIED, [239, 69, 1, 2], 32);
+        for stream in [&first, &second] {
+            control.register_discovered(stream.clone(), peer, DiscoverySource::Sap);
+        }
+        let mut state = control.state.lock().unwrap();
+        // mDNS describes one lane before the other.
+        state.upsert(first, Announcement::Mdns("first".into()));
+        assert_eq!(state.rx_lanes.len(), 2);
+        assert!(state.rx_lanes.iter().all(|lane| lane.source_ip == peer));
     }
 
     #[test]
