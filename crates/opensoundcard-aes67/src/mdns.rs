@@ -1,6 +1,8 @@
 use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
@@ -44,12 +46,14 @@ impl Service {
 pub struct Responder {
     daemon: ServiceDaemon,
     host: String,
+    browsing: Mutex<Vec<String>>,
 }
 
 impl Responder {
     pub fn new() -> Result<Self, MdnsError> {
         Ok(Self {
             daemon: ServiceDaemon::new()?,
+            browsing: Mutex::default(),
             host: format!("{}-opensoundcard-aes67.local.", hostname_label()),
         })
     }
@@ -68,6 +72,7 @@ impl Responder {
 
     pub fn browse(&self, service_type: &str) -> Result<Receiver<BrowseEvent>, MdnsError> {
         let raw = self.daemon.browse(service_type)?;
+        self.browsing.lock().unwrap().push(service_type.to_owned());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for event in raw.iter() {
@@ -83,6 +88,7 @@ impl Responder {
                     ServiceEvent::ServiceRemoved(_, fullname) => {
                         Some(BrowseEvent::Removed { fullname })
                     }
+                    ServiceEvent::SearchStopped(_) => break,
                     _ => None,
                 };
                 if let Some(event) = mapped {
@@ -93,6 +99,17 @@ impl Responder {
             }
         });
         Ok(rx)
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        for service_type in self.browsing.get_mut().unwrap() {
+            let _ = self.daemon.stop_browse(service_type);
+        }
+        if let Ok(status) = self.daemon.shutdown() {
+            let _ = status.recv_timeout(Duration::from_secs(1));
+        }
     }
 }
 
@@ -168,6 +185,26 @@ fn hostname_label() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_responder_stops_daemon_and_idle_browse() {
+        let responder = Responder::new().unwrap();
+        let daemon = responder.daemon.clone();
+        let events = responder.browse("_osc-test._tcp.local.").unwrap();
+        drop(responder);
+        assert_eq!(
+            daemon
+                .status()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            mdns_sd::DaemonStatus::Shutdown
+        );
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
 
     #[test]
     fn ravenna_service_builds_subtype_domain() {

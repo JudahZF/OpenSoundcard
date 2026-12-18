@@ -1,7 +1,8 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,6 @@ const DISCOVERY_STALE_AFTER: Duration = Duration::from_secs(90);
 const RTP_JITTER_ALPHA: f64 = 1.0 / 16.0;
 /// Most flows one device direction is split into (128 channels at 32 wide).
 pub const MAX_LANES: usize = 4;
-const MAX_RETIRED_SDPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DiscoverySource {
@@ -211,7 +211,7 @@ pub enum ControlError {
     StreamMismatch,
     #[error("unsupported AES67 packet")]
     Unsupported,
-    #[error("AES67 frame needs {required} bytes but interface MTU is {mtu}")]
+    #[error("AES67 IP packet needs {required} bytes but interface MTU is {mtu}")]
     MtuTooSmall { mtu: usize, required: usize },
 }
 
@@ -222,12 +222,26 @@ pub struct Control {
     threads: Vec<JoinHandle<()>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Announcement {
+    Sap {
+        source: Ipv4Addr,
+        origin: String,
+    },
+    Mdns(String),
+    Manual {
+        source: DiscoverySource,
+        source_ip: Ipv4Addr,
+    },
+}
+
 #[derive(Clone, Debug)]
 struct State {
     running: bool,
     sap_running: bool,
     mdns_running: bool,
     rtsp_running: bool,
+    announcements: Vec<(Announcement, DiscoveredStream)>,
     discovered_by_flow: HashMap<(Ipv4Addr, u16), DiscoveredStream>,
     observed_fallback: Option<DiscoveredStream>,
     ptp: PtpTracker,
@@ -238,8 +252,9 @@ struct State {
     /// Ordered transmit lanes (1..=MAX_LANES); lane 0 is the single flow.
     tx_streams: Vec<StreamConfig>,
     local_sdps: Vec<String>,
-    /// SDPs replaced by a group move, still to be withdrawn over SAP.
-    retired_sdps: Vec<String>,
+    /// Increment only the moved lane's SDP version so an old delete cannot
+    /// withdraw its replacement.
+    session_versions: [u64; MAX_LANES],
 }
 
 impl State {
@@ -249,6 +264,7 @@ impl State {
             sap_running: false,
             mdns_running: false,
             rtsp_running: false,
+            announcements: Vec::new(),
             discovered_by_flow: HashMap::new(),
             observed_fallback: None,
             ptp: PtpTracker::default(),
@@ -256,62 +272,95 @@ impl State {
             lane_health: [RtpHealth::default(); MAX_LANES],
             tx_streams: tx_lanes(config),
             local_sdps: Vec::new(),
-            retired_sdps: Vec::new(),
+            session_versions: [0; MAX_LANES],
         };
         state.resolve_tx_conflict();
-        state.local_sdps = local_sdps(&state.tx_streams);
-        state.retired_sdps.clear();
+        state.local_sdps = local_sdps(&state.tx_streams, &state.session_versions);
         state
     }
 
-    fn upsert(&mut self, stream: AudioStream, source_ip: Ipv4Addr, source: DiscoverySource) {
+    fn upsert(&mut self, stream: AudioStream, id: Announcement) {
         let key = (stream.dst_addr, stream.dst_port);
-        // An announcement describes the flow better than an RTP guess.
         if self
             .observed_fallback
             .as_ref()
-            .is_some_and(|fallback| (fallback.stream.dst_addr, fallback.stream.dst_port) == key)
+            .is_some_and(|fallback| flow_key(fallback) == key)
         {
             self.observed_fallback = None;
         }
-        let entry = self
-            .discovered_by_flow
-            .entry(key)
-            .or_insert_with(|| DiscoveredStream {
+        let (source, source_ip) = match &id {
+            Announcement::Sap { source, .. } => (DiscoverySource::Sap, *source),
+            Announcement::Mdns(_)
+            | Announcement::Manual {
+                source: DiscoverySource::MdnsRtsp,
+                ..
+            } => (DiscoverySource::MdnsRtsp, stream.origin_addr),
+            Announcement::Manual { source, source_ip } => (*source, *source_ip),
+        };
+        self.announcements.retain(|(old, entry)| match &id {
+            Announcement::Mdns(_) => old != &id,
+            Announcement::Sap { .. } => old != &id || flow_key(entry) != key,
+            Announcement::Manual { .. } => {
+                flow_key(entry) != key || entry.discovery_sources != source.bits()
+            }
+        });
+        self.announcements.push((
+            id,
+            DiscoveredStream {
                 session_name: stream.session_name.clone(),
                 source_ip,
-                stream: stream.clone(),
-                discovery_sources: 0,
+                stream,
+                discovery_sources: source.bits(),
                 last_seen: Instant::now(),
                 ssrc: 0,
-            });
-        entry.session_name = stream.session_name.clone();
-        entry.source_ip = source_ip;
-        entry.stream = stream;
-        entry.discovery_sources |= source.bits();
-        entry.last_seen = Instant::now();
+            },
+        ));
+        self.rebuild_registry();
         self.resolve_tx_conflict();
-        self.refresh_rx();
     }
 
-    fn remove(&mut self, stream: &AudioStream) {
+    fn remove(&mut self, id: &Announcement) {
+        let before = self.announcements.len();
+        self.announcements.retain(|(old, _)| old != id);
+        if self.announcements.len() != before {
+            self.rebuild_registry();
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let before = self.announcements.len();
+        self.announcements.retain(|(_, entry)| {
+            entry.discovery_sources == DiscoverySource::MdnsRtsp.bits()
+                || now.duration_since(entry.last_seen) < DISCOVERY_STALE_AFTER
+        });
+        if self.announcements.len() != before {
+            self.rebuild_registry();
+        }
+        self.expire_fallback(now);
+    }
+
+    fn expire_fallback(&mut self, now: Instant) {
         if self
-            .discovered_by_flow
-            .remove(&(stream.dst_addr, stream.dst_port))
-            .is_some()
+            .observed_fallback
+            .as_ref()
+            .is_some_and(|stream| now.duration_since(stream.last_seen) >= DISCOVERY_STALE_AFTER)
         {
+            self.observed_fallback = None;
             self.refresh_rx();
         }
     }
 
-    fn expire(&mut self) {
-        let now = Instant::now();
-        let before = self.discovered_by_flow.len();
-        self.discovered_by_flow
-            .retain(|_, stream| now.duration_since(stream.last_seen) < DISCOVERY_STALE_AFTER);
-        if self.discovered_by_flow.len() != before {
-            self.refresh_rx();
+    /// Newest metadata wins, while each source keeps its own lifetime.
+    fn rebuild_registry(&mut self) {
+        self.discovered_by_flow.clear();
+        for (_, stream) in self.announcements.iter().rev() {
+            let current = self
+                .discovered_by_flow
+                .entry(flow_key(stream))
+                .or_insert_with(|| stream.clone());
+            current.discovery_sources |= stream.discovery_sources;
         }
+        self.refresh_rx();
     }
 
     fn rx_template(&self) -> StreamConfig {
@@ -369,12 +418,21 @@ impl State {
                     return None;
                 }
                 lanes.sort_by_key(|stream| {
+                    let range = split_channel_range(&stream.session_name).1;
                     (
-                        split_channel_range(&stream.session_name).1,
+                        range,
+                        range.map(|_| Reverse(stream.last_seen)),
                         stream.stream.session_id,
                         flow_key(stream),
                     )
                 });
+                lanes.dedup_by(|a, b| {
+                    let range = split_channel_range(&a.session_name).1;
+                    range.is_some() && range == split_channel_range(&b.session_name).1
+                });
+                if lanes.len() < count {
+                    return None;
+                }
                 lanes.truncate(count);
                 let named = split_channel_range(&lanes[0].session_name).1.is_some();
                 for (index, lane) in lanes.iter().enumerate() {
@@ -405,14 +463,25 @@ impl State {
     }
 
     fn refresh_rx(&mut self) {
-        let lanes = self.select_lanes();
+        let mut lanes = self.select_lanes();
+        let mut learned_source = None;
         for (index, lane) in lanes.iter().enumerate() {
-            let same = self
-                .rx_lanes
-                .get(index)
-                .is_some_and(|old| flow_key(old) == flow_key(lane));
+            let same = self.rx_lanes.get(index).is_some_and(|old| {
+                flow_key(old) == flow_key(lane)
+                    && old.stream.origin_addr == lane.stream.origin_addr
+                    && old.stream.session_id == lane.stream.session_id
+                    && old.session_name == lane.session_name
+                    && (lane.source_ip.is_unspecified() || old.source_ip == lane.source_ip)
+            });
             if !same {
                 self.lane_health[index].restart();
+            } else if lane.source_ip.is_unspecified() {
+                learned_source = Some(self.rx_lanes[index].source_ip);
+            }
+        }
+        if let Some(source) = learned_source {
+            for lane in &mut lanes {
+                lane.source_ip = source;
             }
         }
         self.rx_lanes = lanes;
@@ -432,7 +501,7 @@ impl State {
                 }
             })
             .unwrap_or_default();
-        let health = &self.lane_health[..self.rx_lanes.len().max(1)];
+        let health = &self.lane_health;
         ControlSnapshot {
             running: self.running,
             selected_stream: selected,
@@ -447,7 +516,7 @@ impl State {
             rtp_loss_count: health.iter().map(|lane| lane.loss_count).sum(),
             rtp_sequence_reset_count: health.iter().map(|lane| lane.sequence_reset_count).sum(),
             rtp_timestamp_jump_count: health.iter().map(|lane| lane.timestamp_jump_count).sum(),
-            rtp_jitter_samples: health
+            rtp_jitter_samples: health[..self.rx_lanes.len()]
                 .iter()
                 .map(|lane| lane.jitter_samples)
                 .fold(0.0, f64::max),
@@ -495,15 +564,31 @@ impl State {
                 discovered(candidate) || others(candidate)
             });
             self.tx_streams[lane].dst_ip = next;
-            changed = true;
+            if !self.local_sdps.is_empty() {
+                self.session_versions[lane] += 1;
+                changed = true;
+            }
         }
         if changed {
-            let fresh = local_sdps(&self.tx_streams);
-            let old = std::mem::replace(&mut self.local_sdps, fresh);
-            self.retired_sdps.extend(old);
-            let excess = self.retired_sdps.len().saturating_sub(MAX_RETIRED_SDPS);
-            self.retired_sdps.drain(..excess);
+            self.local_sdps = local_sdps(&self.tx_streams, &self.session_versions);
         }
+    }
+
+    fn sap_updates(
+        &self,
+        announced: &mut Vec<String>,
+        periodic: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let retired = announced
+            .extract_if(.., |sdp| !self.local_sdps.contains(sdp))
+            .collect();
+        let pending = self
+            .local_sdps
+            .iter()
+            .filter(|sdp| periodic || !announced.contains(sdp))
+            .cloned()
+            .collect();
+        (retired, pending)
     }
 
     fn rx_groups(&self) -> Vec<Ipv4Addr> {
@@ -516,10 +601,7 @@ impl State {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct RtpHealth {
-    last_sequence: Option<u16>,
-    last_timestamp: Option<u32>,
-    last_arrival_packet: u64,
-    packet_index: u64,
+    last_packet: Option<(rtp::RtpHeader, Instant)>,
     loss_count: u64,
     sequence_reset_count: u64,
     timestamp_jump_count: u64,
@@ -530,37 +612,39 @@ impl RtpHealth {
     /// Forgets the last packet so a new flow on this lane is not counted as
     /// loss; counters stay cumulative.
     fn restart(&mut self) {
-        self.last_sequence = None;
-        self.last_timestamp = None;
+        self.last_packet = None;
+        self.jitter_samples = 0.0;
     }
 
-    fn observe(&mut self, sequence: u16, timestamp: u32, samples_per_packet: u16) {
-        self.packet_index = self.packet_index.wrapping_add(1);
-        if let Some(last_sequence) = self.last_sequence {
-            let expected = last_sequence.wrapping_add(1);
-            if sequence != expected {
-                let gap = sequence.wrapping_sub(expected);
-                if gap > 0 && gap < 0x8000 {
-                    self.loss_count += gap as u64;
-                } else {
-                    self.sequence_reset_count += 1;
-                }
-            }
+    fn observe(
+        &mut self,
+        header: rtp::RtpHeader,
+        arrival: Instant,
+        samples_per_packet: u16,
+        rate: u32,
+    ) {
+        let Some((previous, last_arrival)) = self.last_packet.replace((header, arrival)) else {
+            return;
+        };
+        if previous.ssrc != header.ssrc {
+            self.jitter_samples = 0.0;
+            return;
         }
-        if let Some(last_timestamp) = self.last_timestamp {
-            let expected = last_timestamp.wrapping_add(samples_per_packet as u32);
-            if timestamp != expected {
-                self.timestamp_jump_count += 1;
-            }
-            let transit = (timestamp.wrapping_sub(last_timestamp) as i64)
-                - ((self.packet_index - self.last_arrival_packet) as i64
-                    * samples_per_packet as i64);
-            let delta = transit.unsigned_abs() as f64;
-            self.jitter_samples += (delta - self.jitter_samples) * RTP_JITTER_ALPHA;
+        let gap = header
+            .sequence_number
+            .wrapping_sub(previous.sequence_number.wrapping_add(1));
+        match gap {
+            0 => {}
+            1..0x8000 => self.loss_count += u64::from(gap),
+            _ => self.sequence_reset_count += 1,
         }
-        self.last_sequence = Some(sequence);
-        self.last_timestamp = Some(timestamp);
-        self.last_arrival_packet = self.packet_index;
+        let increment = header.timestamp.wrapping_sub(previous.timestamp) as i32;
+        if increment != i32::from(samples_per_packet) {
+            self.timestamp_jump_count += 1;
+        }
+        let elapsed = arrival.duration_since(last_arrival).as_secs_f64() * f64::from(rate);
+        let delta = (elapsed - f64::from(increment)).abs();
+        self.jitter_samples += (delta - self.jitter_samples) * RTP_JITTER_ALPHA;
     }
 }
 
@@ -596,11 +680,6 @@ impl Control {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut state) = self.state.lock() {
-            if state.sap_running {
-                for sdp in &state.local_sdps {
-                    let _ = send_sap_delete(self.config.interface_ip, sdp);
-                }
-            }
             state.running = false;
             state.sap_running = false;
             state.mdns_running = false;
@@ -611,15 +690,21 @@ impl Control {
         }
     }
 
+    // Without a SAP listener there may be no periodic expiry tick.
+    fn rx_state(&self) -> Option<MutexGuard<'_, State>> {
+        let mut state = self.state.lock().ok()?;
+        state.expire(Instant::now());
+        Some(state)
+    }
+
     pub fn snapshot(&self) -> ControlSnapshot {
-        self.state
-            .lock()
+        self.rx_state()
             .map(|state| state.snapshot())
             .unwrap_or_default()
     }
 
     pub fn discovered_streams(&self) -> Vec<DiscoveredStream> {
-        let Ok(state) = self.state.lock() else {
+        let Some(state) = self.rx_state() else {
             return Vec::new();
         };
         let mut streams: Vec<_> = state.discovered_by_flow.values().cloned().collect();
@@ -632,13 +717,12 @@ impl Control {
 
     /// Receive lane 0, or the single selected flow.
     pub fn selected_stream(&self) -> Option<DiscoveredStream> {
-        self.state.lock().ok()?.rx_lanes.first().cloned()
+        self.rx_state()?.rx_lanes.first().cloned()
     }
 
     /// Ordered receive lanes; index matches [`Control::observe_lane`].
     pub fn selected_lanes(&self) -> Vec<DiscoveredStream> {
-        self.state
-            .lock()
+        self.rx_state()
             .map(|state| state.rx_lanes.clone())
             .unwrap_or_default()
     }
@@ -685,8 +769,10 @@ impl Control {
         if udp.src_ip == self.config.interface_ip {
             return Err(ControlError::StreamMismatch);
         }
+        let arrival = Instant::now();
         let rtp = rtp::parse(udp.payload)?;
         let mut state = self.state.lock().map_err(|_| ControlError::Unsupported)?;
+        state.expire_fallback(arrival);
         if !state.rx_lanes.is_empty() {
             let searched = if any_lane { state.rx_lanes.len() } else { 1 };
             let index = state.rx_lanes[..searched]
@@ -696,18 +782,40 @@ impl Control {
                 })
                 .ok_or(ControlError::StreamMismatch)?;
             let lane = &state.rx_lanes[index];
-            if (state.tx_streams.len() > 1 && udp.src_ip != lane.source_ip)
-                || lane.stream.payload_type != rtp.header.payload_type
+            if lane.stream.payload_type != rtp.header.payload_type
                 || (lane.ssrc != 0 && lane.ssrc != rtp.header.ssrc)
             {
                 return Err(ControlError::StreamMismatch);
             }
             let samples_per_packet = lane.stream.samples_per_packet();
-            state.lane_health[index].observe(
-                rtp.header.sequence_number,
-                rtp.header.timestamp,
-                samples_per_packet,
-            );
+            let rate = lane.stream.sample_rate;
+            if state.tx_streams.len() > 1 {
+                // An unspecified SDP origin leaves the whole set unpinned.
+                if lane.source_ip.is_unspecified() {
+                    let expected = pcm::encoded_len(
+                        lane.stream.encoding,
+                        usize::from(lane.stream.channels),
+                        usize::from(samples_per_packet),
+                    )?;
+                    if udp.src_ip.is_unspecified() || rtp.payload.len() != expected {
+                        return Err(ControlError::StreamMismatch);
+                    }
+                    for lane in &mut state.rx_lanes {
+                        lane.source_ip = udp.src_ip;
+                    }
+                } else if lane.source_ip != udp.src_ip {
+                    return Err(ControlError::StreamMismatch);
+                }
+            } else if lane.discovery_sources == DiscoverySource::ObservedRtp.bits() {
+                if lane.source_ip != udp.src_ip {
+                    return Err(ControlError::StreamMismatch);
+                }
+                if let Some(fallback) = &mut state.observed_fallback {
+                    fallback.last_seen = arrival;
+                    state.rx_lanes[index].last_seen = arrival;
+                }
+            }
+            state.lane_health[index].observe(rtp.header, arrival, samples_per_packet, rate);
             return Ok(Some((index, state.rx_lanes[index].clone())));
         }
 
@@ -734,11 +842,8 @@ impl Control {
             return Err(ControlError::StreamMismatch);
         };
         let samples_per_packet = lane.stream.samples_per_packet();
-        state.lane_health[0].observe(
-            rtp.header.sequence_number,
-            rtp.header.timestamp,
-            samples_per_packet,
-        );
+        let rate = lane.stream.sample_rate;
+        state.lane_health[0].observe(rtp.header, arrival, samples_per_packet, rate);
         Ok(Some((0, state.rx_lanes[0].clone())))
     }
 
@@ -749,7 +854,17 @@ impl Control {
         source: DiscoverySource,
     ) {
         if let Ok(mut state) = self.state.lock() {
-            state.upsert(stream, source_ip, source);
+            let id = match source {
+                DiscoverySource::Sap => Announcement::Sap {
+                    source: source_ip,
+                    origin: format!(
+                        "o=- {} {} IN IP4 {}",
+                        stream.session_id, stream.session_version, stream.origin_addr
+                    ),
+                },
+                _ => Announcement::Manual { source, source_ip },
+            };
+            state.upsert(stream, id);
         }
     }
 
@@ -778,7 +893,7 @@ impl Control {
                         Err(_) => break,
                     }
                     if let Ok(mut state) = state.lock() {
-                        state.expire();
+                        state.expire(Instant::now());
                     }
                 }
             }
@@ -803,9 +918,17 @@ impl Control {
             let membership = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok();
             let mut joined: Vec<Ipv4Addr> = Vec::with_capacity(MAX_LANES);
             let mut last_announce = Instant::now() - ANNOUNCE_INTERVAL;
+            let mut announced = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                let (groups, retired) = match state.lock() {
-                    Ok(mut state) => (state.rx_groups(), std::mem::take(&mut state.retired_sdps)),
+                let periodic = last_announce.elapsed() >= ANNOUNCE_INTERVAL;
+                let (groups, (retired, pending)) = match state.lock() {
+                    Ok(mut state) => {
+                        state.expire_fallback(Instant::now());
+                        (
+                            state.rx_groups(),
+                            state.sap_updates(&mut announced, periodic),
+                        )
+                    }
                     Err(_) => break,
                 };
                 if let Some(socket) = &membership {
@@ -821,27 +944,21 @@ impl Control {
                         }
                     }
                 }
-                if !retired.is_empty() {
-                    for sdp in &retired {
-                        let _ = sender.delete(sdp);
-                    }
-                    // Announce the moved groups now, not in 30 s.
-                    last_announce = Instant::now() - ANNOUNCE_INTERVAL;
+                for sdp in retired {
+                    let _ = sender.delete(&sdp);
                 }
-                if last_announce.elapsed() >= ANNOUNCE_INTERVAL {
-                    if let Ok(state) = state.lock() {
-                        for sdp in &state.local_sdps {
-                            let _ = sender.announce(sdp);
-                        }
+                for sdp in pending {
+                    if sender.announce(&sdp).is_ok() && !announced.contains(&sdp) {
+                        announced.push(sdp);
                     }
+                }
+                if periodic {
                     last_announce = Instant::now();
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            if let Ok(state) = state.lock() {
-                for sdp in &state.local_sdps {
-                    let _ = sender.delete(sdp);
-                }
+            for sdp in announced {
+                let _ = sender.delete(&sdp);
             }
         });
         self.threads.push(handle);
@@ -853,8 +970,12 @@ impl Control {
         let config = self.config;
         let names = tx_session_names(&tx_lanes(&config));
         let handle = thread::spawn(move || {
-            let Ok(responder) = Responder::new() else {
-                return;
+            let responder = match Responder::new() {
+                Ok(responder) => responder,
+                Err(error) => {
+                    eprintln!("opensoundcard aes67 mdns: {error}");
+                    return;
+                }
             };
             let fullnames: Vec<String> = names
                 .iter()
@@ -864,11 +985,20 @@ impl Control {
                         .ok()
                 })
                 .collect();
+            let browse = responder.browse("_ravenna_session._sub._rtsp._tcp.local.");
+            if fullnames.is_empty() {
+                if let Err(error) = &browse {
+                    eprintln!(
+                        "opensoundcard aes67 mdns: registration and browsing failed: {error}"
+                    );
+                    return;
+                }
+            }
             if let Ok(mut state) = state.lock() {
                 state.mdns_running = true;
             }
 
-            if let Ok(rx) = responder.browse("_ravenna_session._sub._rtsp._tcp.local.") {
+            if let Ok(rx) = browse {
                 while !stop.load(Ordering::Relaxed) {
                     match rx.recv_timeout(LISTEN_TICK) {
                         Ok(BrowseEvent::Found(service)) => {
@@ -884,12 +1014,17 @@ impl Control {
                                 );
                                 if let Ok(stream) = rtsp::describe(&url) {
                                     if let Ok(mut state) = state.lock() {
-                                        state.upsert(stream, *host, DiscoverySource::MdnsRtsp);
+                                        let name = service.fullname.to_ascii_lowercase();
+                                        state.upsert(stream, Announcement::Mdns(name));
                                     }
                                 }
                             }
                         }
-                        Ok(BrowseEvent::Removed { .. }) => {}
+                        Ok(BrowseEvent::Removed { fullname }) => {
+                            if let Ok(mut state) = state.lock() {
+                                state.remove(&Announcement::Mdns(fullname.to_ascii_lowercase()));
+                            }
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -905,6 +1040,10 @@ impl Control {
             }
             if let Ok(mut state) = state.lock() {
                 state.mdns_running = false;
+                state
+                    .announcements
+                    .retain(|(id, _)| !matches!(id, Announcement::Mdns(_)));
+                state.rebuild_registry();
             }
         });
         self.threads.push(handle);
@@ -1073,63 +1212,68 @@ pub fn packet_frame_len(
     channel_count: u8,
     samples_per_packet: u16,
 ) -> Result<usize, ControlError> {
+    Ok(packet::ethernet_header_len(vlan_tagged.then_some(0))
+        + ip_packet_len(encoding, channel_count, samples_per_packet)?)
+}
+
+fn ip_packet_len(
+    encoding: Encoding,
+    channel_count: u8,
+    samples_per_packet: u16,
+) -> Result<usize, ControlError> {
     let pcm_len = pcm::encoded_len(
         encoding,
         channel_count as usize,
         samples_per_packet as usize,
     )?;
-    Ok(packet::ethernet_header_len(vlan_tagged.then_some(0))
-        + packet::IPV4_HEADER_LEN
-        + packet::UDP_HEADER_LEN
-        + rtp::FIXED_HEADER_LEN
-        + pcm_len)
+    Ok(packet::IPV4_HEADER_LEN + packet::UDP_HEADER_LEN + rtp::FIXED_HEADER_LEN + pcm_len)
 }
 
 pub fn select_samples_per_packet(
     mtu: usize,
-    vlan_tagged: bool,
+    _vlan_tagged: bool,
     encoding: Encoding,
     channel_count: u8,
     sample_rate: SampleRate,
 ) -> Result<u16, ControlError> {
     let [one_ms, short] = [PacketTime::Ms1, PacketTime::Us125]
         .map(|packet_time| packet_time.frames(sample_rate) as u16);
-    for samples in [one_ms, short] {
-        if packet_frame_len(vlan_tagged, encoding, channel_count, samples)? <= mtu {
-            return Ok(samples);
-        }
+    if ip_packet_len(encoding, channel_count, one_ms)? <= mtu {
+        return Ok(one_ms);
     }
-    Err(ControlError::MtuTooSmall {
-        mtu,
-        required: packet_frame_len(vlan_tagged, encoding, channel_count, short)?,
-    })
+    let required = ip_packet_len(encoding, channel_count, short)?;
+    if required <= mtu {
+        Ok(short)
+    } else {
+        Err(ControlError::MtuTooSmall { mtu, required })
+    }
 }
 
 fn handle_sap_packet(state: &Arc<Mutex<State>>, packet: SapPacket, local_ip: Ipv4Addr) {
     if packet.source == local_ip {
         return;
     }
+    let Some(origin) = packet.sdp.lines().find(|line| line.starts_with("o=")) else {
+        return;
+    };
+    let id = Announcement::Sap {
+        source: packet.source,
+        origin: origin.to_owned(),
+    };
     match packet.kind {
         SapKind::Announce => {
             if let Ok(stream) = AudioStream::from_sdp(&packet.sdp) {
                 if let Ok(mut state) = state.lock() {
-                    state.upsert(stream, packet.source, DiscoverySource::Sap);
+                    state.upsert(stream, id);
                 }
             }
         }
         SapKind::Delete => {
-            if let Ok(stream) = AudioStream::from_sdp(&packet.sdp) {
-                if let Ok(mut state) = state.lock() {
-                    state.remove(&stream);
-                }
+            if let Ok(mut state) = state.lock() {
+                state.remove(&id);
             }
         }
     }
-}
-
-fn send_sap_delete(local_ip: Ipv4Addr, sdp: &str) -> std::io::Result<()> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(local_ip, 0))?;
-    SapSender::to_default_group(socket, local_ip).delete(sdp)
 }
 
 /// Splits the device into 2 or 4 equal lanes when `config.tx_stream` is one
@@ -1175,14 +1319,16 @@ fn tx_session_names(lanes: &[StreamConfig]) -> Vec<String> {
         .collect()
 }
 
-fn local_sdps(lanes: &[StreamConfig]) -> Vec<String> {
+fn local_sdps(lanes: &[StreamConfig], versions: &[u64; MAX_LANES]) -> Vec<String> {
     let single = lanes.len() == 1;
     lanes
         .iter()
         .zip(tx_session_names(lanes))
-        .map(|(tx, name)| {
+        .enumerate()
+        .map(|(index, (tx, name))| {
             let mut stream = local_audio_stream_from_tx(*tx, name);
-            // A unique o= line gives each lane its own SAP message hash.
+            stream.session_version = versions[index];
+            // Each lane has its own SDP session identity.
             if !single {
                 stream.session_id = u64::from(tx.ssrc);
             }
@@ -1370,10 +1516,21 @@ mod tests {
                 6
             );
         }
-        assert!(matches!(
-            select_samples_per_packet(1200, true, Encoding::L32, 64, SampleRate::Hz48000),
-            Err(ControlError::MtuTooSmall { .. })
-        ));
+        for vlan in [false, true] {
+            let mut stream = config().tx_stream;
+            stream.channel_count = 10;
+            stream.vlan_tci = vlan.then_some(42);
+            stream.fit_to_mtu(1492).unwrap();
+            assert_eq!(stream.samples_per_packet, 48);
+            assert_eq!(
+                packet_frame_len(vlan, Encoding::L24, 10, 48).unwrap(),
+                if vlan { 1498 } else { 1494 }
+            );
+            assert!(matches!(
+                select_samples_per_packet(1200, vlan, Encoding::L32, 64, SampleRate::Hz48000),
+                Err(ControlError::MtuTooSmall { required: 1576, .. })
+            ));
+        }
     }
 
     #[test]
@@ -1434,6 +1591,62 @@ mod tests {
     }
 
     #[test]
+    fn fallback_refreshes_then_expires_without_sap() {
+        let control = Control::new(ControlConfig {
+            enable_sap: false,
+            ..config()
+        });
+        let mut tx = config().tx_stream;
+        tx.src_ip = Ipv4Addr::new(192, 168, 1, 20);
+        let mut packet = [0; 1500];
+        let mut observe = |tx: &StreamConfig| {
+            let (len, _) = encode_packet(tx, &[0.0; 96], 48, &mut packet).unwrap();
+            control.observe_packet(&packet[..len]).unwrap().unwrap()
+        };
+        let first = observe(&tx);
+        control
+            .state
+            .lock()
+            .unwrap()
+            .observed_fallback
+            .as_mut()
+            .unwrap()
+            .last_seen -= Duration::from_secs(30);
+        assert!(observe(&tx).last_seen >= first.last_seen);
+        let mut state = control.state.lock().unwrap();
+        assert_eq!(
+            state.observed_fallback.as_ref().unwrap().last_seen,
+            state.rx_lanes[0].last_seen
+        );
+        state.observed_fallback.as_mut().unwrap().last_seen -= DISCOVERY_STALE_AFTER;
+        drop(state);
+        assert!(control.selected_stream().is_none());
+        assert!(control.state.lock().unwrap().rx_groups().is_empty());
+        tx.dst_ip = Ipv4Addr::new(239, 69, 1, 7);
+        assert_eq!(observe(&tx).stream.dst_addr, tx.dst_ip);
+    }
+
+    #[test]
+    fn jitter_uses_arrival_spacing_and_resets_on_ssrc_change() {
+        let mut health = RtpHealth::default();
+        let now = Instant::now();
+        let mut bytes = [0; rtp::FIXED_HEADER_LEN];
+        bytes[0] = 0x80;
+        let mut header = rtp::parse(&bytes).unwrap().header;
+        header.timestamp = u32::MAX - 47;
+        health.observe(header, now, 48, 48_000);
+        header.timestamp = 0;
+        header.sequence_number += 1;
+        health.observe(header, now + Duration::from_millis(2), 48, 48_000);
+        assert!((health.jitter_samples - 3.0).abs() < 1e-9);
+        assert_eq!(health.timestamp_jump_count, 0);
+        header.ssrc += 1;
+        health.observe(header, now + Duration::from_millis(3), 48, 48_000);
+        assert_eq!(health.jitter_samples, 0.0);
+        assert_eq!(health.sequence_reset_count, 0);
+    }
+
+    #[test]
     fn auto_selects_discovery_before_observed_rtp() {
         let control = Control::new(config());
         let sap = AudioStream::new(
@@ -1470,6 +1683,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sap_delete_matches_sender_and_origin_and_keeps_mdns() {
+        let control = Control::new(config());
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let mut stream = AudioStream::new("Peer", peer, Ipv4Addr::new(239, 69, 1, 1));
+        control.register_discovered(stream.clone(), peer, DiscoverySource::MdnsRtsp);
+        let receive = |packet| handle_sap_packet(&control.state, packet, config().interface_ip);
+        let first = stream.to_sdp();
+        receive(SapPacket::announce(peer, &first));
+        stream.session_id = 42;
+        let second = stream.to_sdp().replace("o=-", "o=alice");
+        receive(SapPacket::announce(peer, &second));
+        receive(SapPacket::delete(peer, first));
+        receive(SapPacket::delete(Ipv4Addr::LOCALHOST, &second));
+        receive(SapPacket::delete(peer, stream.to_sdp()));
+        assert_eq!(control.selected_stream().unwrap().stream.session_id, 42);
+        assert_eq!(control.snapshot().discovery_source, DiscoverySource::Sap);
+        let delete = SapPacket::delete(peer, second);
+        assert_eq!(delete.sdp, "o=alice 42 0 IN IP4 192.168.1.20\r\n");
+        receive(SapPacket::decode(&delete.encode()).unwrap());
+        assert_eq!(
+            control.snapshot().discovery_source,
+            DiscoverySource::MdnsRtsp
+        );
+        assert_eq!(control.selected_stream().unwrap().stream.session_id, 0);
+    }
+
+    #[test]
+    fn mdns_lifetime_follows_fullname_independently_of_sap() {
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let mut state = State::new(&config());
+        let id = Announcement::Mdns("peer._rtsp._tcp.local.".into());
+        let mut stream = AudioStream::new("Peer", peer, Ipv4Addr::new(239, 69, 1, 1));
+        state.upsert(stream.clone(), id.clone());
+        state.upsert(
+            stream.clone(),
+            Announcement::Sap {
+                source: peer,
+                origin: "o=- 0 0 IN IP4 192.168.1.20".into(),
+            },
+        );
+        state.expire(Instant::now() + DISCOVERY_STALE_AFTER);
+        assert_eq!(
+            state.rx_lanes[0].discovery_sources,
+            DiscoverySource::MdnsRtsp.bits()
+        );
+        stream.dst_addr = Ipv4Addr::new(239, 69, 1, 2);
+        state.upsert(stream.clone(), id.clone());
+        assert_eq!(state.snapshot().discovered_count, 1);
+        assert_eq!(state.rx_groups(), [stream.dst_addr]);
+        state.remove(&id);
+        assert!(state.rx_lanes.is_empty());
+    }
+
     fn config_96k() -> ControlConfig {
         let mut config = config();
         config.tx_stream.sample_rate = SampleRate::Hz96000;
@@ -1486,6 +1753,12 @@ mod tests {
         assert_eq!(at_96k(8).unwrap(), 12);
         assert_eq!(at_96k(32).unwrap(), 12);
         assert!(matches!(at_96k(64), Err(ControlError::MtuTooSmall { .. })));
+        for rate in [SampleRate::Hz48000, SampleRate::Hz96000] {
+            assert!(matches!(
+                select_samples_per_packet(1500, false, Encoding::L24, 128, rate),
+                Err(ControlError::MtuTooSmall { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1653,6 +1926,8 @@ mod tests {
     fn tx_conflict_moves_only_the_colliding_lane_and_retires_its_sdp() {
         let control = Control::new(split_config(Ipv4Addr::new(192, 168, 1, 10), 64, 16));
         let peer = Ipv4Addr::new(192, 168, 1, 20);
+        let mut announced = control.state.lock().unwrap().local_sdps.clone();
+        let previous = announced[1].clone();
         control.register_discovered(
             AudioStream::new("Peer", peer, Ipv4Addr::new(239, 69, 0, 3)),
             peer,
@@ -1665,7 +1940,10 @@ mod tests {
             .collect();
         assert_eq!(groups, [2, 6, 4, 5]);
         let state = control.state.lock().unwrap();
-        assert_eq!(state.retired_sdps.len(), 4);
+        let (retired, pending) = state.sap_updates(&mut announced, false);
+        assert_eq!(retired, [previous]);
+        assert_eq!(pending, [state.local_sdps[1].clone()]);
+        assert_eq!(announced.len(), 3);
         assert!(state.local_sdps[1].contains("c=IN IP4 239.69.0.6/32"));
     }
 
@@ -1711,6 +1989,61 @@ mod tests {
         );
         assert_eq!(control.snapshot().selected_lane_count, 4);
         assert_eq!(control.selected_stream().unwrap().session_name, "Peer 1-16");
+    }
+
+    #[test]
+    fn latest_named_range_wins_without_filling_a_gap() {
+        let control = Control::new(split_config(config().interface_ip, 64, 32));
+        let peer = Ipv4Addr::new(192, 168, 1, 20);
+        for last in [1, 2] {
+            control.register_discovered(
+                lane_stream("Peer 1-32", peer, [239, 69, 1, last], 32),
+                peer,
+                DiscoverySource::Sap,
+            );
+        }
+        assert!(control.selected_lanes().is_empty());
+        control.register_discovered(
+            lane_stream("Peer 33-64", peer, [239, 69, 1, 3], 32),
+            peer,
+            DiscoverySource::Sap,
+        );
+        assert_eq!(
+            control.state.lock().unwrap().rx_groups(),
+            [Ipv4Addr::new(239, 69, 1, 2), Ipv4Addr::new(239, 69, 1, 3)]
+        );
+    }
+
+    #[test]
+    fn split_mdns_uses_sdp_or_learns_one_media_source_for_the_set() {
+        let media = Ipv4Addr::new(192, 168, 1, 20);
+        let server = Ipv4Addr::new(192, 168, 1, 30);
+        for origin in [media, Ipv4Addr::UNSPECIFIED] {
+            let control = Control::new(split_config(config().interface_ip, 64, 32));
+            let first = lane_stream("Peer 1-32", origin, [239, 69, 1, 1], 32);
+            let second = lane_stream("Peer 33-64", origin, [239, 69, 1, 2], 32);
+            for stream in [&first, &second] {
+                control.register_discovered(stream.clone(), server, DiscoverySource::MdnsRtsp);
+            }
+            let observe = |stream: &AudioStream, source| {
+                let mut tx = StreamConfig::from_audio_stream(stream, [2; 6], 42);
+                tx.src_ip = source;
+                let mut packet = [0; 1500];
+                let (len, _) = encode_packet(&tx, &[0.0; 192], 6, &mut packet).unwrap();
+                control.observe_lane(&packet[..len])
+            };
+            assert_eq!(observe(&second, media).unwrap().unwrap().0, 1);
+            control.register_discovered(first.clone(), server, DiscoverySource::MdnsRtsp);
+            assert!(matches!(
+                observe(&first, server),
+                Err(ControlError::StreamMismatch)
+            ));
+            assert_eq!(observe(&first, media).unwrap().unwrap().0, 0);
+            assert!(control
+                .selected_lanes()
+                .iter()
+                .all(|lane| lane.source_ip == media));
+        }
     }
 
     #[test]
@@ -1792,6 +2125,10 @@ mod tests {
         skipped.timestamp = a_tx[1].timestamp.wrapping_add(2 * 6);
         b.observe_lane(&frame(&skipped)).unwrap();
         assert_eq!(b.snapshot().rtp_loss_count, 1);
+        b.observe_lane(&frame(&skipped)).unwrap();
+        let before = b.snapshot();
+        assert_eq!(before.rtp_sequence_reset_count, 1);
+        assert_eq!(before.rtp_timestamp_jump_count, 2);
 
         let mut own = b.tx_streams()[0];
         own.dst_ip = a_tx[0].dst_ip;
@@ -1805,5 +2142,19 @@ mod tests {
             b.observe_lane(&frame(&stranger)),
             Err(ControlError::StreamMismatch)
         ));
+
+        handle_sap_packet(&b.state, SapPacket::delete(a_ip, &a_sdps[1]), b_ip);
+        let after = b.snapshot();
+        assert_eq!(after.selected_lane_count, 0);
+        assert_eq!(after.rtp_loss_count, before.rtp_loss_count);
+        assert_eq!(
+            after.rtp_sequence_reset_count,
+            before.rtp_sequence_reset_count
+        );
+        assert_eq!(
+            after.rtp_timestamp_jump_count,
+            before.rtp_timestamp_jump_count
+        );
+        assert_eq!(after.rtp_jitter_samples, 0.0);
     }
 }

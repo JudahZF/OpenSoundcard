@@ -60,7 +60,11 @@ impl SapPacket {
             kind: SapKind::Delete,
             msg_id_hash: origin_hash(&sdp),
             source,
-            sdp,
+            sdp: sdp
+                .lines()
+                .find(|line| line.starts_with("o="))
+                .map(|origin| format!("{origin}\r\n"))
+                .unwrap_or(sdp),
         }
     }
 
@@ -113,7 +117,7 @@ impl SapPacket {
         }
 
         let rest = &input[pos..];
-        if rest.starts_with(b"v=") {
+        if rest.starts_with(b"v=") || (kind == SapKind::Delete && rest.starts_with(b"o=")) {
             // SAP permits omitting the MIME string when the body starts with SDP.
         } else if let Some(nul) = rest.iter().position(|byte| *byte == 0) {
             let content_type = std::str::from_utf8(&rest[..nul]).map_err(|_| SapError::NotUtf8)?;
@@ -137,17 +141,14 @@ impl SapPacket {
     }
 }
 
+/// SAP identifies a particular version of the complete announcement.
 pub fn origin_hash(sdp: &str) -> u16 {
-    let key = sdp
-        .lines()
-        .find(|line| line.starts_with("o="))
-        .unwrap_or(sdp);
     let mut hash = 0x811c_9dc5_u32;
-    for byte in key.bytes() {
+    for byte in sdp.bytes() {
         hash ^= byte as u32;
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    ((hash >> 16) ^ (hash & 0xffff)) as u16
+    (((hash >> 16) ^ (hash & 0xffff)) as u16).max(1)
 }
 
 pub struct SapSender {
@@ -225,7 +226,17 @@ mod tests {
 
         assert_eq!(SapPacket::decode(&announce.encode()).unwrap(), announce);
         assert_eq!(SapPacket::decode(&delete.encode()).unwrap(), delete);
+        assert_eq!(delete.sdp, "o=- 5 5 IN IP4 192.168.1.1\r\n");
         assert_eq!(announce.msg_id_hash, delete.msg_id_hash);
+        let moved = format!("{SDP}c=IN IP4 239.69.0.3/32\r\n");
+        assert_ne!(
+            announce.msg_id_hash,
+            SapPacket::announce(source, moved).msg_id_hash
+        );
+        assert_eq!(
+            announce.msg_id_hash,
+            SapPacket::announce(source, SDP).msg_id_hash
+        );
     }
 
     #[test]
